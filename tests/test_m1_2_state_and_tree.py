@@ -1154,3 +1154,142 @@ def test_regression_recomputed_swa_pages_backfill_existing_tree_path() -> None:
     pool.verify_integrity()
     for pk in pool.pool_keys:
         assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_swa_self_recycle_beats_leased_tree_eviction() -> None:
+    """Regression 5: expired exclusive SWA page is recycled before evicting leased tree nodes."""
+    device = _device()
+    cfg = _make_dory_config(kv_mode="per_loop", sliding_window=4)
+    model = _init_dory(cfg, device=device, dtype=torch.float32, seed=605)
+    backend = "triton" if device.type == "cuda" else "torch"
+    runner = LoopModelRunner(model, device=device, dtype=torch.float32, ops_backend=backend)
+    plan = runner.state_plan
+
+    # KV_SWA has capacity 3: 1 page for leased prefix + 2 pages for active seq (0 free pages left).
+    pool_caps: dict[PoolKey, int] = {}
+    for spec in plan.layer_specs:
+        n_passes = plan.max_loops if spec.stage == "core" else 1
+        for p in range(n_passes):
+            pk: PoolKey = (spec.state_kind, spec.stage, p)
+            pool_caps[pk] = 3 if spec.state_kind == StateKind.KV_SWA else 32
+
+    pool = StatePool(
+        plan, num_pages_per_pool=pool_caps, page_size=4, device=device, dtype=torch.float32
+    )
+    tree = SegmentedPrefixTree(pool, kv_mode="per_loop", current_policy_version=0)
+    loop_budget = 2
+
+    # 1. Cache a 2-token leased prefix (occupies 1 SWA page).
+    leased_prefix = [90, 91]
+    tree.match_and_create_branch(1, "leased-r", leased_prefix, loop_budget=loop_budget)
+    tree.prepare_step(1, new_total_len=2, earliest_query_pos=0)
+    pool.mark_step_committed(1)
+    tree.commit_and_release_branch(
+        1, leased_prefix, keep_lease=True, rollout_start_ts=10.0, lease_ttl_sec=600.0
+    )
+
+    # 2. Run active seq 2 for 8 tokens (occupies remaining 2 SWA pages -> 0 free SWA pages).
+    seq2_toks = list(range(10, 22))  # 12 tokens total
+    tree.match_and_create_branch(2, "active-r", seq2_toks[:8], loop_budget=loop_budget)
+    tree.prepare_step(2, new_total_len=8, earliest_query_pos=0)
+    runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[2],
+            token_ids_per_seq=[seq2_toks[:8]],
+            start_positions=[0],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    )
+    pool.mark_step_committed(2)
+
+    for pk in pool.pools_for_loop_budget(loop_budget):
+        if pk[0] == StateKind.KV_SWA:
+            assert pool.free_page_count(pk) == 0
+
+    # 3. Extend seq 2 from 8 -> 12 (earliest_query_pos=8): seq 2's page 0 is expired & exclusive
+    # and MUST be recycled BEFORE evicting the leased 2-token prefix!
+    tree.prepare_step(2, new_total_len=12, earliest_query_pos=8)
+    logits_12 = runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[2],
+            token_ids_per_seq=[seq2_toks[8:12]],
+            start_positions=[8],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    ).logits
+    pool.mark_step_committed(2)
+
+    # Leased 2-token prefix must remain completely intact (matched_len == 2, effective == 2)!
+    m_leased = tree.match_prefix(leased_prefix + [92], loop_budget=loop_budget)
+    assert m_leased.matched_len == 2
+    assert m_leased.effective_prefix_len == 2
+
+    # Numerically confirm the recycled SWA page produced exact logits.
+    solo_12 = _solo_simple_kv_run(
+        runner, seq2_toks, [], loop_budget=loop_budget, page_size=4
+    )[0]
+    assert torch.allclose(logits_12, solo_12, atol=1e-5, rtol=1e-5)
+
+    tree.release_branch_without_commit(2)
+    tree.clear_all_unlocked()
+    pool.verify_integrity()
+    for pk in pool.pool_keys:
+        assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_mid_node_eager_bind_oom_preserves_full_cached_prefix() -> None:
+    """Regression 6: failed mid-node eager bind must neither split nor shorten the 6-token cache."""
+    device = _device()
+    cfg = _make_dory_config(kv_mode="per_loop", sliding_window=64)
+    model = _init_dory(cfg, device=device, dtype=torch.float32, seed=606)
+    pool = StatePool(
+        model.get_state_plan(),
+        num_pages_per_pool=2,
+        page_size=4,
+        device=device,
+        dtype=torch.float32,
+    )
+    tree = SegmentedPrefixTree(pool, kv_mode="per_loop", current_policy_version=0)
+    loop_budget = 2
+
+    prefix_6 = [1, 2, 3, 4, 5, 6]
+    tree.match_and_create_branch(0, "p0", prefix_6, loop_budget=loop_budget)
+    tree.prepare_step(0, new_total_len=6)
+    pool.mark_step_committed(0)
+    node = tree.commit_and_release_branch(0, prefix_6)
+    assert node.end_pos == 6
+    assert node.lock_ref == 0
+
+    snap_free = {pk: pool.free_page_count(pk) for pk in pool.pool_keys}
+    snap_rc = {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys}
+
+    # Fork from token 5 (mid-node < 6) with eager copy under 2-page cap -> must fail cleanly
+    # WITHOUT splitting node or shrinking the cached 6-token prefix down to 5!
+    m_mid = tree.match_prefix([1, 2, 3, 4, 5, 99], loop_budget=loop_budget)
+    assert m_mid.effective_prefix_len == 5
+    with pytest.raises(OutOfPagesError):
+        tree.create_branch_from_match(1, "mid-fail", m_mid, copy_mode="eager")
+
+    pool.verify_integrity()
+    assert not pool.has_active_seq(1)
+    assert node.end_pos == 6
+    assert node.children == {}
+    assert node.lock_ref == 0
+    assert {pk: pool.free_page_count(pk) for pk in pool.pool_keys} == snap_free
+    assert {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys} == snap_rc
+
+    # Full 6-token prefix must STILL be reusable!
+    m_after = tree.match_prefix(prefix_6 + [7], loop_budget=loop_budget)
+    assert m_after.matched_len == 6
+    assert m_after.effective_prefix_len == 6
+
+    tree.clear_all_unlocked()
+    pool.verify_integrity()
+    for pk in pool.pool_keys:
+        assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages

@@ -450,16 +450,11 @@ class SegmentedPrefixTree:
         else:
             prefix_node = match.matched_node
 
-        # Verify readability is still intact on the live path before splitting/allocating.
+        # Verify readability is still intact on the live path before pinning/allocating.
         if self._check_readable_prefix(prefix_node, eff_len, pools) != eff_len:
             raise RuntimeError(
                 f"Matched prefix under {match.root_key} lost readable pages before bind"
             )
-
-        if eff_len < prefix_node.end_pos:
-            split_offset = eff_len - prefix_node.start_pos
-            prefix_node = self.split_node(prefix_node, split_offset)
-        assert prefix_node.end_pos == eff_len
 
         page_size = self.state_pool.page_size
         tail_valid_len = eff_len % page_size
@@ -469,7 +464,8 @@ class SegmentedPrefixTree:
         branch_pages: dict[PoolKey, list[int]] = {}
         branch_cow: dict[PoolKey, bool] = {}
 
-        # Pin source path BEFORE any tx.alloc() so eviction can never evict our own source!
+        # Pin the UNSPLIT source node BEFORE any tx.alloc() so neither the matched prefix
+        # nor its unsplit suffix can be mutated or evicted if allocation fails with OOM.
         self._inc_path_lock(prefix_node, delta=1)
         tx = PoolTransaction(self.state_pool)
         try:
@@ -507,6 +503,17 @@ class SegmentedPrefixTree:
             self._dec_path_lock(prefix_node, delta=1)
             raise
 
+        # Only split the tree node AFTER all allocations have committed cleanly.
+        pinned_node = prefix_node
+        if eff_len < prefix_node.end_pos:
+            split_offset = eff_len - prefix_node.start_pos
+            upper = self.split_node(prefix_node, split_offset)
+            # split_node inherited our temporary +1 pin onto both upper and lower; release
+            # the lower suffix's pin so only upper (and its ancestors) remain pinned by seq_id.
+            prefix_node.lock_ref -= 1
+            pinned_node = upper
+        assert pinned_node.end_pos == eff_len
+
         state = ActiveSeqState(
             seq_id=seq_id,
             rollout_id=rollout_id,
@@ -519,7 +526,7 @@ class SegmentedPrefixTree:
             tail_valid_len=tail_valid_len,
         )
         self.state_pool.register_active_seq(state)
-        self._active_pins[seq_id] = prefix_node
+        self._active_pins[seq_id] = pinned_node
         return state
 
     def prepare_step(

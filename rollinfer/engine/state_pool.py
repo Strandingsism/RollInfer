@@ -453,14 +453,14 @@ class StatePool(KVStateAccessor):
                     pages_copy[logical_p] = EVICTED_PAGE_ID
 
                 def _alloc_or_recycle(pk: PoolKey) -> int:
-                    try:
-                        return tx.alloc(pk, state.policy_version, evict_fn=evict_fn)
-                    except OutOfPagesError:
-                        if rec_queue:
-                            _, rec_pid = rec_queue.popleft()
-                            recycled_pids.add(rec_pid)
-                            return rec_pid
-                        raise
+                    # Strict priority: 1) free page -> 2) this seq's expired exclusive SWA page -> 3) tree eviction.
+                    if self.free_page_count(pk) > 0:
+                        return tx.alloc(pk, state.policy_version, evict_fn=None)
+                    if rec_queue:
+                        _, rec_pid = rec_queue.popleft()
+                        recycled_pids.add(rec_pid)
+                        return rec_pid
+                    return tx.alloc(pk, state.policy_version, evict_fn=evict_fn)
 
                 # Trigger CoW copy on the shared partial tail page before appending new tokens.
                 if cow_flag and new_total_len > state.committed_len:
