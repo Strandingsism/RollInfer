@@ -34,6 +34,7 @@ packages = ["rollinfer"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 # Pull PyTorch from the official CUDA 13.0 wheel index matching local RTX 5070 Ti setup.
 [tool.uv.sources]
