@@ -864,3 +864,293 @@ def test_three_tier_rl_eviction_order_and_zero_leak() -> None:
     pool.verify_integrity()
     for pk in pool.pool_keys:
         assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_eager_bind_does_not_evict_own_source_prefix() -> None:
+    """Regression 1: eager tail-page allocation under 2-page pressure never evicts its source."""
+    device = _device()
+    cfg = _make_dory_config(kv_mode="per_loop", sliding_window=64)
+    model = _init_dory(cfg, device=device, dtype=torch.float32, seed=601)
+    pool = StatePool(
+        model.get_state_plan(),
+        num_pages_per_pool=2,
+        page_size=4,
+        device=device,
+        dtype=torch.float32,
+    )
+    tree = SegmentedPrefixTree(pool, kv_mode="per_loop", current_policy_version=0)
+    loop_budget = 2
+    prefix = [1, 2, 3, 4, 5, 6]  # 6 tokens occupies both pages (page 0 full + page 1 tail)
+
+    m0, _ = tree.match_and_create_branch(0, "r0", prefix, loop_budget=loop_budget)
+    assert m0.effective_prefix_len == 0
+    tree.prepare_step(0, new_total_len=len(prefix))
+    pool.mark_step_committed(0)
+    node = tree.commit_and_release_branch(0, prefix)
+    assert node.lock_ref == 0
+
+    snap_free = {pk: pool.free_page_count(pk) for pk in pool.pool_keys}
+    snap_rc = {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys}
+
+    # Attempting eager bind needs a 3rd page -> must fail cleanly with OutOfPagesError,
+    # keeping source prefix intact (still reusable for 6 tokens) with lock_ref == 0.
+    m_hit = tree.match_prefix(prefix + [7], loop_budget=loop_budget)
+    assert m_hit.effective_prefix_len == 6
+    with pytest.raises(OutOfPagesError):
+        tree.create_branch_from_match(1, "r1", m_hit, copy_mode="eager")
+
+    pool.verify_integrity()
+    assert not pool.has_active_seq(1)
+    assert node.lock_ref == 0
+    assert {pk: pool.free_page_count(pk) for pk in pool.pool_keys} == snap_free
+    assert {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys} == snap_rc
+
+    m_after = tree.match_prefix(prefix + [8], loop_budget=loop_budget)
+    assert m_after.effective_prefix_len == 6
+
+    tree.clear_all_unlocked()
+    pool.verify_integrity()
+    for pk in pool.pool_keys:
+        assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_stale_match_after_intervening_split_and_atomic_bind() -> None:
+    """Regression 2: matching A(len=3) and B(len=5) then binding B before A must not crash."""
+    device = _device()
+    cfg = _make_dory_config(kv_mode="per_loop", sliding_window=64)
+    model = _init_dory(cfg, device=device, dtype=torch.float32, seed=602)
+    backend = "triton" if device.type == "cuda" else "torch"
+    runner = LoopModelRunner(model, device=device, dtype=torch.float32, ops_backend=backend)
+    pool = StatePool(
+        runner.state_plan, num_pages_per_pool=32, page_size=4, device=device, dtype=torch.float32
+    )
+    tree = SegmentedPrefixTree(pool, kv_mode="per_loop", current_policy_version=0)
+    loop_budget = 2
+
+    base = [10, 20, 30, 40, 50, 60]
+    m0, _ = tree.match_and_create_branch(0, "base", base, loop_budget=loop_budget)
+    tree.prepare_step(0, new_total_len=len(base))
+    runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[0],
+            token_ids_per_seq=[m0.recompute_tokens],
+            start_positions=[0],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    )
+    pool.mark_step_committed(0)
+    tree.commit_and_release_branch(0, base)
+
+    req_a = [10, 20, 30, 99]  # matches 3
+    req_b = [10, 20, 30, 40, 50, 88]  # matches 5
+
+    # Match both first, then bind B (splitting at 5) BEFORE binding A (splitting at 3).
+    m_a = tree.match_prefix(req_a, loop_budget=loop_budget)
+    m_b = tree.match_prefix(req_b, loop_budget=loop_budget)
+    assert m_a.effective_prefix_len == 3
+    assert m_b.effective_prefix_len == 5
+
+    tree.create_branch_from_match(2, "rB", m_b, copy_mode="cow")
+    tree.create_branch_from_match(1, "rA", m_a, copy_mode="cow")
+
+    tree.prepare_step(1, new_total_len=len(req_a))
+    tree.prepare_step(2, new_total_len=len(req_b))
+    logits_ab = runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[1, 2],
+            token_ids_per_seq=[m_a.recompute_tokens, m_b.recompute_tokens],
+            start_positions=[m_a.recompute_start_pos, m_b.recompute_start_pos],
+            loop_budgets=[loop_budget, loop_budget],
+            device=device,
+        ),
+        pool,
+    ).logits
+    pool.mark_step_committed(1)
+    pool.mark_step_committed(2)
+
+    solo_a = _solo_simple_kv_run(runner, req_a, [], loop_budget=loop_budget, page_size=4)[0]
+    solo_b = _solo_simple_kv_run(runner, req_b, [], loop_budget=loop_budget, page_size=4)[0]
+    assert torch.allclose(logits_ab[0:1], solo_a, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(logits_ab[1:2], solo_b, atol=1e-4, rtol=1e-4)
+
+    tree.commit_and_release_branch(2, req_b)
+    tree.commit_and_release_branch(1, req_a)
+    tree.clear_all_unlocked()
+    pool.verify_integrity()
+    for pk in pool.pool_keys:
+        assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_prepare_step_oom_rolls_back_swa_and_duplicate_seq_id_no_leak() -> None:
+    """Regression 3: Full-pool OOM preserves SWA page table & free_pages; duplicate seq_id leaks 0."""
+    device = _device()
+    cfg = _make_dory_config(kv_mode="per_loop", sliding_window=4)
+    model = _init_dory(cfg, device=device, dtype=torch.float32, seed=603)
+    plan = model.get_state_plan()
+
+    # Give KV_FULL pools only 2 pages (enough for 8 tokens, OOM at 12), KV_SWA plenty of pages.
+    pool_caps: dict[PoolKey, int] = {}
+    for spec in plan.layer_specs:
+        n_passes = plan.max_loops if spec.stage == "core" else 1
+        for p in range(n_passes):
+            pk: PoolKey = (spec.state_kind, spec.stage, p)
+            pool_caps[pk] = 2 if spec.state_kind == StateKind.KV_FULL else 16
+
+    pool = StatePool(
+        plan, num_pages_per_pool=pool_caps, page_size=4, device=device, dtype=torch.float32
+    )
+    tree = SegmentedPrefixTree(pool, kv_mode="per_loop", current_policy_version=0)
+    loop_budget = 2
+
+    # 1. Commit 8 tokens (pages [0, 1] in both SWA and FULL), then fail extending to 12.
+    toks_8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    tree.match_and_create_branch(1, "s1", toks_8, loop_budget=loop_budget)
+    tree.prepare_step(1, new_total_len=8, earliest_query_pos=0)
+    pool.mark_step_committed(1)
+
+    snap_free = {pk: pool.free_page_count(pk) for pk in pool.pool_keys}
+    snap_rc = {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys}
+    snap_pages = {
+        pk: list(pages) for pk, pages in pool.get_active_seq(1).pool_pages.items()
+    }
+
+    with pytest.raises(OutOfPagesError):
+        tree.prepare_step(1, new_total_len=12, earliest_query_pos=8)
+
+    # SWA page tables, free_pages, and refcounts must remain bit-for-bit unchanged after OOM!
+    pool.verify_integrity()
+    assert {pk: pool.free_page_count(pk) for pk in pool.pool_keys} == snap_free
+    assert {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys} == snap_rc
+    assert {
+        pk: list(pages) for pk, pages in pool.get_active_seq(1).pool_pages.items()
+    } == snap_pages
+    for pk, pages in pool.get_active_seq(1).pool_pages.items():
+        if pk[0] == StateKind.KV_SWA:
+            assert pages[0] != EVICTED_PAGE_ID
+
+    # 2. Duplicate seq_id must fail upfront before pinning or incrementing any page refcount.
+    node = tree.commit_and_release_branch(1, toks_8)
+    m_hit = tree.match_prefix(toks_8 + [9], loop_budget=loop_budget)
+    tree.create_branch_from_match(2, "s2", m_hit, copy_mode="cow")
+    assert node.lock_ref == 1
+
+    dup_snap_rc = {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys}
+    with pytest.raises(ValueError, match="already registered"):
+        tree.create_branch_from_match(2, "s2-dup", m_hit, copy_mode="cow")
+    with pytest.raises(ValueError, match="already registered"):
+        tree.match_and_create_branch(2, "s2-dup2", toks_8 + [9], loop_budget=loop_budget)
+
+    assert node.lock_ref == 1
+    assert {pk: list(pool.get_pool_meta(pk).refcounts) for pk in pool.pool_keys} == dup_snap_rc
+
+    tree.release_branch_without_commit(2)
+    assert node.lock_ref == 0
+    tree.clear_all_unlocked()
+    pool.verify_integrity()
+    for pk in pool.pool_keys:
+        assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_recomputed_swa_pages_backfill_existing_tree_path() -> None:
+    """Regression 4: recomputed SWA pages on a short prefix backfill evicted (-1) tree slots."""
+    device = _device()
+    cfg = _make_dory_config(kv_mode="per_loop", sliding_window=4)
+    model = _init_dory(cfg, device=device, dtype=torch.float32, seed=604)
+    backend = "triton" if device.type == "cuda" else "torch"
+    runner = LoopModelRunner(model, device=device, dtype=torch.float32, ops_backend=backend)
+    pool = StatePool(
+        runner.state_plan, num_pages_per_pool=32, page_size=4, device=device, dtype=torch.float32
+    )
+    tree = SegmentedPrefixTree(pool, kv_mode="per_loop", current_policy_version=0)
+    loop_budget = 2
+
+    # 1. Run 12-token sequence in two chunks so SWA page 0 (0..3) is evicted before commit.
+    long_toks = list(range(10, 22))
+    tree.match_and_create_branch(1, "long", long_toks[:8], loop_budget=loop_budget)
+    tree.prepare_step(1, new_total_len=8, earliest_query_pos=0)
+    runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[1],
+            token_ids_per_seq=[long_toks[:8]],
+            start_positions=[0],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    )
+    pool.mark_step_committed(1)
+
+    tree.prepare_step(1, new_total_len=12, earliest_query_pos=8)
+    runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[1],
+            token_ids_per_seq=[long_toks[8:12]],
+            start_positions=[8],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    )
+    pool.mark_step_committed(1)
+    tree.commit_and_release_branch(1, long_toks)
+
+    # Confirm short 4-token prefix initially cannot reuse SWA page 0 (matched=4, effective=0).
+    short_4 = long_toks[:4]
+    m_before = tree.match_prefix(short_4, loop_budget=loop_budget)
+    assert m_before.matched_len == 4
+    assert m_before.effective_prefix_len == 0
+
+    # 2. Recompute short_4 from scratch and commit -> must backfill SWA page 0 in tree!
+    tree.create_branch_from_match(2, "short-recompute", m_before)
+    tree.prepare_step(2, new_total_len=4, earliest_query_pos=0)
+    logits_short = runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[2],
+            token_ids_per_seq=[short_4],
+            start_positions=[0],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    ).logits
+    pool.mark_step_committed(2)
+    tree.commit_and_release_branch(2, short_4)
+
+    # 3. Subsequent queries for short_4 (100% hit -> eff=3) and short_4 + [99] (eff=4) MUST reuse it!
+    m_after_same = tree.match_prefix(short_4, loop_budget=loop_budget)
+    assert m_after_same.matched_len == 4
+    assert m_after_same.effective_prefix_len == 3
+
+    ext_5 = short_4 + [99]
+    m_after_ext, _ = tree.match_and_create_branch(3, "short-hit", ext_5, loop_budget=loop_budget)
+    assert m_after_ext.effective_prefix_len == 4
+    tree.prepare_step(3, new_total_len=5, earliest_query_pos=4)
+    logits_ext = runner.forward(
+        ForwardBatch.from_sequences(
+            mode=BatchMode.PREFILL,
+            seq_ids=[3],
+            token_ids_per_seq=[[99]],
+            start_positions=[4],
+            loop_budgets=[loop_budget],
+            device=device,
+        ),
+        pool,
+    ).logits
+    pool.mark_step_committed(3)
+    solo_ext = _solo_simple_kv_run(runner, ext_5, [], loop_budget=loop_budget, page_size=4)[0]
+    solo_short = _solo_simple_kv_run(runner, short_4, [], loop_budget=loop_budget, page_size=4)[0]
+    assert torch.allclose(logits_short, solo_short, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(logits_ext, solo_ext, atol=1e-5, rtol=1e-5)
+
+    tree.release_branch_without_commit(3)
+    tree.clear_all_unlocked()
+    pool.verify_integrity()
+    for pk in pool.pool_keys:
+        assert pool.free_page_count(pk) == pool.get_pool_meta(pk).num_pages

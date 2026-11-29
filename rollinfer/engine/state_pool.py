@@ -408,9 +408,13 @@ class StatePool(KVStateAccessor):
                 f"committed_len={state.committed_len}, earliest_query_pos={earliest_query_pos}"
             )
 
-        # First reclaim permanently expired SWA pages strictly before the earliest query's
-        # sliding window. These pages can never be read by this step or any future step.
-        expired_swa_pages: list[tuple[PoolKey, int]] = []
+        # Identify permanently expired SWA pages strictly before earliest_query_pos's
+        # sliding window, WITHOUT mutating state.pool_pages or refcounts yet so any
+        # downstream OutOfPagesError leaves SWA page tables and free_pages 100% intact.
+        # If an SWA pool runs out of free pages, exclusively-owned (rc==1) expired pages
+        # of this sequence can be staged for recycling and only take effect on commit().
+        expired_by_pool: dict[PoolKey, list[tuple[int, int]]] = {}
+        recyclable_by_pool: dict[PoolKey, deque[tuple[int, int]]] = {}
         for pool_key, pages in state.pool_pages.items():
             window = self._pools[pool_key].sliding_window
             if window is None:
@@ -418,13 +422,18 @@ class StatePool(KVStateAccessor):
             min_readable_pos = max(0, earliest_query_pos - window + 1)
             min_readable_page = min_readable_pos // self._page_size
             limit = min(min_readable_page, len(pages))
+            exp_list: list[tuple[int, int]] = []
+            rec_queue: deque[tuple[int, int]] = deque()
             for logical_p in range(limit):
                 pid = pages[logical_p]
                 if pid != EVICTED_PAGE_ID:
-                    pages[logical_p] = EVICTED_PAGE_ID
-                    expired_swa_pages.append((pool_key, pid))
-        for pool_key, pid in expired_swa_pages:
-            self.dec_ref(pool_key, pid)
+                    exp_list.append((logical_p, pid))
+                    if self.refcount(pool_key, pid) == 1:
+                        rec_queue.append((logical_p, pid))
+            if exp_list:
+                expired_by_pool[pool_key] = exp_list
+            if rec_queue:
+                recyclable_by_pool[pool_key] = rec_queue
 
         needed_pages = (new_total_len + self._page_size - 1) // self._page_size
         next_pool_pages: dict[PoolKey, list[int]] = {}
@@ -435,25 +444,43 @@ class StatePool(KVStateAccessor):
             for pool_key, orig_pages in state.pool_pages.items():
                 pages_copy = list(orig_pages)
                 cow_flag = state.tail_cow[pool_key]
+                recycled_pids: set[int] = set()
+                rec_queue = recyclable_by_pool.get(pool_key)
+
+                # Mark expired SWA positions as evicted in the staged copy (committed only
+                # if every pool succeeds).
+                for logical_p, _ in expired_by_pool.get(pool_key, ()):
+                    pages_copy[logical_p] = EVICTED_PAGE_ID
+
+                def _alloc_or_recycle(pk: PoolKey) -> int:
+                    try:
+                        return tx.alloc(pk, state.policy_version, evict_fn=evict_fn)
+                    except OutOfPagesError:
+                        if rec_queue:
+                            _, rec_pid = rec_queue.popleft()
+                            recycled_pids.add(rec_pid)
+                            return rec_pid
+                        raise
 
                 # Trigger CoW copy on the shared partial tail page before appending new tokens.
                 if cow_flag and new_total_len > state.committed_len:
                     assert pages_copy, "tail_cow=True requires a shared tail page"
                     old_tail = pages_copy[-1]
                     assert old_tail != EVICTED_PAGE_ID
-                    new_tail = tx.alloc(
-                        pool_key, state.policy_version, evict_fn=evict_fn
-                    )
+                    new_tail = _alloc_or_recycle(pool_key)
                     tx.queue_copy(pool_key, old_tail, new_tail, state.tail_valid_len)
                     tx.defer_dec_ref(pool_key, old_tail)
                     pages_copy[-1] = new_tail
                     cow_flag = False
 
                 while len(pages_copy) < needed_pages:
-                    new_pid = tx.alloc(
-                        pool_key, state.policy_version, evict_fn=evict_fn
-                    )
+                    new_pid = _alloc_or_recycle(pool_key)
                     pages_copy.append(new_pid)
+
+                # Release any expired SWA pages that were not recycled, only on commit().
+                for _, exp_pid in expired_by_pool.get(pool_key, ()):
+                    if exp_pid not in recycled_pids:
+                        tx.defer_dec_ref(pool_key, exp_pid)
 
                 next_pool_pages[pool_key] = pages_copy
                 next_tail_cow[pool_key] = cow_flag

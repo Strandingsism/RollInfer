@@ -67,6 +67,9 @@ class PrefixMatchResult:
     effective_prefix_len: int
     recompute_tokens: list[int]
     recompute_start_pos: int
+    # Exact prefix tokens for [0, effective_prefix_len) so binding safely re-resolves
+    # the live tree path even if another request split matched_node in between.
+    matched_prefix_tokens: tuple[int, ...] = ()
 
 
 class SegmentedPrefixTree:
@@ -306,6 +309,7 @@ class SegmentedPrefixTree:
                 effective_prefix_len=0,
                 recompute_tokens=list(token_ids),
                 recompute_start_pos=0,
+                matched_prefix_tokens=(),
             )
 
         cur = root
@@ -346,7 +350,61 @@ class SegmentedPrefixTree:
             effective_prefix_len=eff_len,
             recompute_tokens=list(token_ids[eff_len:]),
             recompute_start_pos=eff_len,
+            matched_prefix_tokens=tuple(token_ids[:eff_len]),
         )
+
+    def _resolve_live_prefix_node(
+        self, root_key: RootKey, prefix_tokens: tuple[int, ...]
+    ) -> TreeNode:
+        """Walk from root along prefix_tokens to find the live node covering len(prefix_tokens).
+
+        Raises RuntimeError if any segment of the matched prefix was evicted since match_prefix().
+        """
+        root = self._get_or_create_root(root_key)
+        target_len = len(prefix_tokens)
+        cur = root
+        pos = 0
+        while pos < target_len:
+            child = cur.children.get(prefix_tokens[pos])
+            if child is None:
+                raise RuntimeError(
+                    f"Matched prefix under {root_key} is stale (evicted at pos={pos}/{target_len}); "
+                    f"re-run match_prefix() or use match_and_create_branch()"
+                )
+            seg = child.token_ids
+            need = min(len(seg), target_len - pos)
+            if seg[:need] != list(prefix_tokens[pos : pos + need]):
+                raise RuntimeError(
+                    f"Matched prefix token mismatch at pos={pos} under {root_key}"
+                )
+            pos += need
+            cur = child
+        return cur
+
+    def match_and_create_branch(
+        self,
+        seq_id: int,
+        rollout_id: str,
+        token_ids: list[int],
+        loop_budget: int,
+        policy_version: int | None = None,
+        copy_mode: CopyMode = "cow",
+    ) -> tuple[PrefixMatchResult, ActiveSeqState]:
+        """Atomically match prefix and bind an active branch with no stale-match window."""
+        if self.state_pool.has_active_seq(seq_id):
+            raise ValueError(f"seq_id={seq_id} is already registered")
+        match = self.match_prefix(
+            token_ids=token_ids,
+            loop_budget=loop_budget,
+            policy_version=policy_version,
+        )
+        state = self.create_branch_from_match(
+            seq_id=seq_id,
+            rollout_id=rollout_id,
+            match=match,
+            copy_mode=copy_mode,
+        )
+        return match, state
 
     def create_branch_from_match(
         self,
@@ -355,7 +413,15 @@ class SegmentedPrefixTree:
         match: PrefixMatchResult,
         copy_mode: CopyMode = "cow",
     ) -> ActiveSeqState:
-        """Transactionally bind an active branch to a PrefixMatchResult."""
+        """Transactionally bind an active branch to a PrefixMatchResult.
+
+        Validates duplicate seq_id upfront, re-resolves the live prefix node from root
+        (immune to intervening split_node calls), and pins the source path BEFORE any
+        allocation that could trigger eviction (rolling back the pin on failure).
+        """
+        if self.state_pool.has_active_seq(seq_id):
+            raise ValueError(f"seq_id={seq_id} is already registered")
+
         pv, _, loop_budget = match.root_key
         pools = self.state_pool.pools_for_loop_budget(loop_budget)
         eff_len = match.effective_prefix_len
@@ -376,7 +442,20 @@ class SegmentedPrefixTree:
             self._active_pins[seq_id] = self._get_or_create_root(match.root_key)
             return state
 
-        prefix_node = match.matched_node
+        # Re-resolve live node from root so intervening splits never produce stale offsets.
+        if len(match.matched_prefix_tokens) == eff_len:
+            prefix_node = self._resolve_live_prefix_node(
+                match.root_key, match.matched_prefix_tokens
+            )
+        else:
+            prefix_node = match.matched_node
+
+        # Verify readability is still intact on the live path before splitting/allocating.
+        if self._check_readable_prefix(prefix_node, eff_len, pools) != eff_len:
+            raise RuntimeError(
+                f"Matched prefix under {match.root_key} lost readable pages before bind"
+            )
+
         if eff_len < prefix_node.end_pos:
             split_offset = eff_len - prefix_node.start_pos
             prefix_node = self.split_node(prefix_node, split_offset)
@@ -390,6 +469,8 @@ class SegmentedPrefixTree:
         branch_pages: dict[PoolKey, list[int]] = {}
         branch_cow: dict[PoolKey, bool] = {}
 
+        # Pin source path BEFORE any tx.alloc() so eviction can never evict our own source!
+        self._inc_path_lock(prefix_node, delta=1)
         tx = PoolTransaction(self.state_pool)
         try:
             for pool_key in pools:
@@ -423,9 +504,9 @@ class SegmentedPrefixTree:
             tx.commit()
         except Exception:
             tx.rollback()
+            self._dec_path_lock(prefix_node, delta=1)
             raise
 
-        self._inc_path_lock(prefix_node, delta=1)
         state = ActiveSeqState(
             seq_id=seq_id,
             rollout_id=rollout_id,
@@ -582,6 +663,7 @@ class SegmentedPrefixTree:
         cur = root
         matched = 0
         total_len = len(full_token_ids)
+        matched_chain: list[TreeNode] = []
         while matched < total_len:
             child = cur.children.get(full_token_ids[matched])
             if child is None:
@@ -594,9 +676,30 @@ class SegmentedPrefixTree:
             if same < len(seg):
                 cur = self.split_node(child, same)
                 matched += same
+                matched_chain.append(cur)
                 break
             matched += same
             cur = child
+            matched_chain.append(cur)
+
+        # Backfill any previously evicted (-1) SWA pages along the matched path using
+        # valid recomputed physical pages from this branch (same root_key guarantees
+        # identical policy_version, kv_mode, and loop_budget).
+        for node in matched_chain:
+            for pool_key, node_pages in node.pool_page_ids.items():
+                seq_pages = state.pool_pages.get(pool_key)
+                if not seq_pages:
+                    continue
+                for offset_idx, existing_pid in enumerate(node_pages):
+                    if existing_pid != EVICTED_PAGE_ID:
+                        continue
+                    logical_p = node.first_logical_page + offset_idx
+                    if logical_p >= len(seq_pages):
+                        continue
+                    candidate_pid = seq_pages[logical_p]
+                    if candidate_pid != EVICTED_PAGE_ID:
+                        self.state_pool.inc_ref(pool_key, candidate_pid)
+                        node_pages[offset_idx] = candidate_pid
 
         leaf = cur
         if matched < total_len:
