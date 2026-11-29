@@ -120,7 +120,16 @@ def create_fastapi_app(gateway: RolloutGateway) -> FastAPI:
             pause_mode=payload.pause_mode,
             preempt_waiting=payload.preempt_waiting,
         )
-        status = 200 if report.ok else 503
+        if report.ok:
+            status = 200
+        elif (
+            report.error_msg is not None
+            and not report.failed_replicas
+            and "strictly greater" in report.error_msg
+        ):
+            status = 409
+        else:
+            status = 503
         return Response(
             content=msgspec.json.encode(report),
             status_code=status,

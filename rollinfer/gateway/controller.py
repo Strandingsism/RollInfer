@@ -59,10 +59,13 @@ class WeightSyncReport:
     failed_replicas: dict[str, str]
     drained_preempted_ids: list[str]
     undrained_preempted_ids: list[str]
+    error_msg: str | None = None
 
 
 @dataclass
 class _InflightEntry:
+    dispatch_id: str
+    client_req_id: str
     req: GenerateReq
     replica_id: str
     future: asyncio.Future[GenerateResp]
@@ -103,13 +106,18 @@ class ReplicaController:
         self._health_lock = asyncio.Lock()
         self._in_control_rpc: set[str] = set()
         self._next_enqueue_seq = 1
+        self._next_dispatch_seq = 1
 
-        self._inflight_reqs: dict[str, _InflightEntry] = {}
+        # Client req_ids occupied from enqueue until terminal settlement.
+        self._active_client_req_ids: set[str] = set()
+        # Wire dispatch_id -> _InflightEntry (strictly unique per dispatch attempt).
+        self._inflight_by_dispatch: dict[str, _InflightEntry] = {}
         self._inflight_by_replica: dict[str, set[str]] = {
             ep.replica_id: set() for ep in replicas
         }
         self._ctrl_futures: dict[str, asyncio.Future[ControlAck]] = {}
         self._drain_events: dict[str, asyncio.Event] = {}
+        self._queue_expiry_timer: asyncio.TimerHandle | None = None
 
     @property
     def dispatch_locked(self) -> bool:
@@ -150,6 +158,9 @@ class ReplicaController:
 
     async def close(self) -> None:
         self._running = False
+        if self._queue_expiry_timer is not None:
+            self._queue_expiry_timer.cancel()
+            self._queue_expiry_timer = None
         for t in self._tasks:
             t.cancel()
         if self._tasks:
@@ -157,12 +168,18 @@ class ReplicaController:
         self._tasks.clear()
 
         for item in self.waiting_queue.pop_all():
+            self._active_client_req_ids.discard(item.req.req_id)
             if not item.future.done():
                 item.future.set_exception(RuntimeError("Gateway shutting down"))
-        for entry in list(self._inflight_reqs.values()):
+        for entry in list(self._inflight_by_dispatch.values()):
+            self._active_client_req_ids.discard(entry.client_req_id)
             if not entry.future.done():
                 entry.future.set_exception(RuntimeError("Gateway shutting down"))
-        self._inflight_reqs.clear()
+        self._inflight_by_dispatch.clear()
+        for s in self._inflight_by_replica.values():
+            s.clear()
+        self._active_client_req_ids.clear()
+        self._drain_events.clear()
         for fut in self._ctrl_futures.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("Gateway shutting down"))
@@ -193,14 +210,21 @@ class ReplicaController:
             self._on_data_response(replica_id, resp)
 
     def _on_data_response(self, replica_id: str, resp: GenerateResp) -> None:
-        entry = self._inflight_reqs.pop(resp.req_id, None)
-        self._inflight_by_replica[replica_id].discard(resp.req_id)
+        dispatch_id = resp.req_id
+        entry = self._inflight_by_dispatch.get(dispatch_id)
+        if entry is None or entry.replica_id != replica_id:
+            # Ignore late, duplicate, or cross-replica responses so they can never
+            # resolve a retried attempt or corrupt branch accounting.
+            return
+        self._inflight_by_dispatch.pop(dispatch_id, None)
+        self._inflight_by_replica[replica_id].discard(dispatch_id)
+        self._active_client_req_ids.discard(entry.client_req_id)
         now = time.monotonic()
-        if entry is not None:
-            self.router.record_completion(replica_id, entry.req.n, now)
-            if not entry.future.done():
-                entry.future.set_result(resp)
-        ev = self._drain_events.pop(resp.req_id, None)
+        self.router.record_completion(replica_id, entry.req.n, now)
+        if not entry.future.done():
+            client_resp = msgspec.structs.replace(resp, req_id=entry.client_req_id)
+            entry.future.set_result(client_resp)
+        ev = self._drain_events.pop(dispatch_id, None)
         if ev is not None:
             ev.set()
         self._try_dispatch_queued()
@@ -240,50 +264,86 @@ class ReplicaController:
 
     def _dispatch_to_replica_sync(
         self, replica_id: str, req: GenerateReq, future: asyncio.Future[GenerateResp]
-    ) -> None:
-        """Synchronously register inflight state and queue Data ZMQ send without awaiting,
-        guaranteeing zero race with sync_weights() setting _dispatch_locked = True.
+    ) -> str:
+        """Synchronously send a unique per-dispatch wire ID and register inflight state
+        without awaiting, guaranteeing zero race with sync_weights() setting _dispatch_locked.
         """
-        now = time.monotonic()
-        self.router.record_dispatch(replica_id, req, now)
-        self._inflight_reqs[req.req_id] = _InflightEntry(
-            req=req, replica_id=replica_id, future=future, dispatched_ts=now
-        )
-        self._inflight_by_replica[replica_id].add(req.req_id)
-        payload = msgspec.msgpack.encode(req)
+        dispatch_id = f"{req.req_id}::d{self._next_dispatch_seq}"
+        self._next_dispatch_seq += 1
+        wire_req = msgspec.structs.replace(req, req_id=dispatch_id)
+        payload = msgspec.msgpack.encode(wire_req)
         # Non-blocking send onto DEALER queue (sync under single-threaded asyncio loop).
         self._data_socks[replica_id].send(payload, flags=zmq.NOBLOCK)
-
-    def _expire_waiting_queue(self) -> None:
         now = time.monotonic()
-        for expired in self.waiting_queue.pop_expired(now):
+        self.router.record_dispatch(replica_id, req, now)
+        self._inflight_by_dispatch[dispatch_id] = _InflightEntry(
+            dispatch_id=dispatch_id,
+            client_req_id=req.req_id,
+            req=req,
+            replica_id=replica_id,
+            future=future,
+            dispatched_ts=now,
+        )
+        self._inflight_by_replica[replica_id].add(dispatch_id)
+        return dispatch_id
+
+    def _schedule_queue_expiry_timer(self) -> None:
+        """Arm an event-driven timer for the earliest queued deadline, independent of
+        replica liveness, health probe intervals, or dispatch lock state.
+        """
+        if self._queue_expiry_timer is not None:
+            self._queue_expiry_timer.cancel()
+            self._queue_expiry_timer = None
+        if not self._running:
+            return
+        next_dl = self.waiting_queue.next_deadline()
+        if next_dl is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.0, next_dl - time.monotonic())
+        self._queue_expiry_timer = loop.call_later(delay, self._on_queue_expiry_timer)
+
+    def _on_queue_expiry_timer(self) -> None:
+        self._queue_expiry_timer = None
+        self._expire_waiting_queue()
+
+    def _expire_waiting_queue(self, now: float | None = None) -> None:
+        check_now = time.monotonic() if now is None else now
+        for expired in self.waiting_queue.pop_expired(check_now):
+            self._active_client_req_ids.discard(expired.req.req_id)
             if not expired.future.done():
                 expired.future.set_exception(
                     TimeoutError(
                         f"Request '{expired.req.req_id}' timed out in Gateway queue"
                     )
                 )
+        self._schedule_queue_expiry_timer()
 
     def _try_dispatch_queued(self) -> None:
+        # Always enforce waiting-queue expiration even while dispatch is locked or replicas are down.
+        self._expire_waiting_queue()
         if self._dispatch_locked or not self._running:
             return
-        self._expire_waiting_queue()
         now = time.monotonic()
         requeue: list[QueuedRequest] = []
         while len(self.waiting_queue) > 0:
             item = self.waiting_queue.pop()
             assert item is not None
             if item.future.done():
+                self._active_client_req_ids.discard(item.req.req_id)
                 continue
             target = self.router.select_replica(item.req, now)
             if target is None:
                 requeue.append(item)
-                # Keep checking only if an older/smaller-n request could fit; preserve strict
-                # head-of-line Staleness order by stopping once oldest cannot be admitted.
+                # Preserve strict head-of-line Staleness order once oldest cannot be admitted.
                 break
             self._dispatch_to_replica_sync(target, item.req, item.future)
         for item in requeue:
             self.waiting_queue.push(item)
+        self._schedule_queue_expiry_timer()
 
     async def generate(
         self, req: GenerateReq, queue_timeout_sec: float | None = None
@@ -291,18 +351,24 @@ class ReplicaController:
         """Submit a TITO GenerateReq through routing / priority queue and await response."""
         req.validate()
         self.router.validate_request_capacity(req)
-        if req.req_id in self._inflight_reqs:
-            raise ValueError(f"Duplicate in-flight req_id '{req.req_id}'")
+        if req.req_id in self._active_client_req_ids:
+            raise ValueError(f"Duplicate active req_id '{req.req_id}'")
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[GenerateResp] = loop.create_future()
         now = time.monotonic()
+        # Reserve client req_id upfront from enqueue through terminal settlement.
+        self._active_client_req_ids.add(req.req_id)
 
         # Synchronous check + dispatch with zero await between lock check and ZMQ send.
         if not self._dispatch_locked and len(self.waiting_queue) == 0:
             target = self.router.select_replica(req, now)
             if target is not None:
-                self._dispatch_to_replica_sync(target, req, fut)
+                try:
+                    self._dispatch_to_replica_sync(target, req, fut)
+                except Exception:
+                    self._active_client_req_ids.discard(req.req_id)
+                    raise
                 return await fut
 
         timeout = (
@@ -318,11 +384,53 @@ class ReplicaController:
             timeout_sec=timeout,
         )
         self._next_enqueue_seq += 1
-        self.waiting_queue.push(queued)
+        try:
+            self.waiting_queue.push(queued)
+        except Exception:
+            self._active_client_req_ids.discard(req.req_id)
+            raise
         self._try_dispatch_queued()
-        return await fut
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            if self.waiting_queue.remove_by_future(fut):
+                self._active_client_req_ids.discard(req.req_id)
+                self._schedule_queue_expiry_timer()
+            raise
 
     # --- Failure isolation & health probing ---
+
+    def _fail_inflight_dispatch(self, dispatch_id: str, error_msg: str) -> bool:
+        """Atomically settle one in-flight dispatch with a retryable ERROR GenerateResp,
+        releasing branch quota and client req_id ownership exactly once.
+        """
+        entry = self._inflight_by_dispatch.pop(dispatch_id, None)
+        if entry is None:
+            return False
+        self._inflight_by_replica[entry.replica_id].discard(dispatch_id)
+        self._active_client_req_ids.discard(entry.client_req_id)
+        ev = self._drain_events.pop(dispatch_id, None)
+        self.router.record_completion(entry.replica_id, entry.req.n, time.monotonic())
+        if not entry.future.done():
+            err_resp = GenerateResp(
+                req_id=entry.client_req_id,
+                group_id=entry.req.group_id,
+                branches=[
+                    BranchOutput(
+                        rollout_id=rid,
+                        output_token_ids=[],
+                        sampling_logprobs=[],
+                        token_versions=[],
+                        finish_reason=FinishReason.ERROR,
+                    )
+                    for rid in entry.req.rollout_ids
+                ],
+                error_msg=error_msg,
+            )
+            entry.future.set_result(err_resp)
+        if ev is not None:
+            ev.set()
+        return True
 
     def _mark_unhealthy(self, replica_id: str, reason: str, fail_inflight: bool = True) -> None:
         rec = self.router.replicas[replica_id]
@@ -331,33 +439,9 @@ class ReplicaController:
         if not fail_inflight:
             return
         remaining_ids = list(self._inflight_by_replica[replica_id])
-        now = time.monotonic()
-        for req_id in remaining_ids:
-            entry = self._inflight_reqs.pop(req_id, None)
-            self._inflight_by_replica[replica_id].discard(req_id)
-            if entry is None:
-                continue
-            self.router.record_completion(replica_id, entry.req.n, now)
-            if not entry.future.done():
-                err_resp = GenerateResp(
-                    req_id=entry.req.req_id,
-                    group_id=entry.req.group_id,
-                    branches=[
-                        BranchOutput(
-                            rollout_id=rid,
-                            output_token_ids=[],
-                            sampling_logprobs=[],
-                            token_versions=[],
-                            finish_reason=FinishReason.ERROR,
-                        )
-                        for rid in entry.req.rollout_ids
-                    ],
-                    error_msg=f"Replica '{replica_id}' unhealthy ({reason}); retryable",
-                )
-                entry.future.set_result(err_resp)
-            ev = self._drain_events.pop(req_id, None)
-            if ev is not None:
-                ev.set()
+        error_msg = f"Replica '{replica_id}' unhealthy ({reason}); retryable"
+        for dispatch_id in remaining_ids:
+            self._fail_inflight_dispatch(dispatch_id, error_msg)
 
     async def run_health_check_once(self, now: float | None = None) -> None:
         """Probe all non-UNHEALTHY replicas not currently under sync_weights control RPC."""
@@ -369,8 +453,6 @@ class ReplicaController:
                 if rec.state != ReplicaState.UNHEALTHY
                 and rid not in self._in_control_rpc
             ]
-            if not targets:
-                return
 
             async def _probe_one(rid: str) -> None:
                 rec = self.router.replicas[rid]
@@ -434,8 +516,10 @@ class ReplicaController:
                             f"for >{self.config.stall_timeout_sec}s",
                         )
 
-            await asyncio.gather(*(_probe_one(rid) for rid in targets))
-            self._expire_waiting_queue()
+            if targets:
+                await asyncio.gather(*(_probe_one(rid) for rid in targets))
+            # Always expire waiting requests even when 0 replicas are healthy/probeable.
+            self._expire_waiting_queue(now=probe_now)
             self._try_dispatch_queued()
 
     async def _health_loop(self) -> None:
@@ -459,23 +543,67 @@ class ReplicaController:
     ) -> WeightSyncReport:
         """Synchronized pool-wide PAUSE -> drain PREEMPTED -> UPDATE_WEIGHTS -> confirmed RESUME.
 
+        - Validates target_version strictly > current version before locking or pausing any replica.
         - Only replicas confirming RESUME(ok=True, state=READY, policy_version=target_version)
           return to routing.
         - Waits in a bounded drain window for all preempted_req_ids reported in PAUSE ACKs
-          so ACK-before-Data delivery never drops partial rollouts.
+          so ACK-before-Data delivery never drops partial rollouts; any still-missing responses
+          at drain timeout are settled with retryable ERROR and release branch quota exactly once.
         - If 0 replicas confirm READY, keeps dispatch_locked=True without advancing global version.
         """
         async with self._sync_lock:
-            self._dispatch_locked = True
             target_rids = [
                 rid
                 for rid, rec in self.router.replicas.items()
                 if rec.state != ReplicaState.UNHEALTHY
             ]
+            # Validate strictly increasing target_version BEFORE pausing any healthy replica.
+            min_required = max(
+                [self.router.global_policy_version]
+                + [self.router.replicas[rid].policy_version for rid in target_rids]
+            )
+            if target_version <= min_required:
+                return WeightSyncReport(
+                    ok=False,
+                    target_version=target_version,
+                    global_version=self.router.global_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    resumed_replicas=[],
+                    failed_replicas={},
+                    drained_preempted_ids=[],
+                    undrained_preempted_ids=[],
+                    error_msg=(
+                        f"target_version ({target_version}) must be strictly greater than "
+                        f"current policy_version ({min_required})"
+                    ),
+                )
+            if not target_rids:
+                return WeightSyncReport(
+                    ok=False,
+                    target_version=target_version,
+                    global_version=self.router.global_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    resumed_replicas=[],
+                    failed_replicas={},
+                    drained_preempted_ids=[],
+                    undrained_preempted_ids=[],
+                    error_msg="No healthy replicas available for weight sync",
+                )
+
+            self._dispatch_locked = True
             self._in_control_rpc.update(target_rids)
+            target_rids_set = set(target_rids)
+            # Snapshot wire dispatch_id -> (replica_id, client_req_id) before PAUSE so even
+            # preempted responses that arrive ahead of PAUSE ACK map cleanly back to client req_id.
+            paused_dispatch_meta: dict[str, tuple[str, str]] = {
+                did: (entry.replica_id, entry.client_req_id)
+                for did, entry in self._inflight_by_dispatch.items()
+                if entry.replica_id in target_rids_set
+            }
             failed_replicas: dict[str, str] = {}
             paused_rids: list[str] = []
-            expected_preempted: list[str] = []
+            expected_preempted: list[tuple[str, str]] = []
+            seen_preempted: set[str] = set()
 
             try:
                 # 1. Broadcast PAUSE to all healthy replicas.
@@ -508,34 +636,55 @@ class ReplicaController:
                     else:
                         self.router.replicas[rid].state = ReplicaState.PAUSING
                         paused_rids.append(rid)
-                        expected_preempted.extend(res.preempted_req_ids)
+                        for pre_did in res.preempted_req_ids:
+                            meta = paused_dispatch_meta.get(pre_did)
+                            if meta is not None and meta[0] != rid:
+                                continue
+                            if pre_did not in seen_preempted:
+                                seen_preempted.add(pre_did)
+                                expected_preempted.append((rid, pre_did))
 
                 # 2. Bounded drain window for Data ZMQ delivery of all ACK-reported PREEMPTED reqs
                 #    (handles Control ACK arriving ahead of Data frames cleanly).
+                def _client_id_for(dispatch_id: str) -> str:
+                    meta = paused_dispatch_meta.get(dispatch_id)
+                    if meta is not None:
+                        return meta[1]
+                    entry = self._inflight_by_dispatch.get(dispatch_id)
+                    if entry is not None:
+                        return entry.client_req_id
+                    return dispatch_id
+
                 drained_ids: list[str] = []
                 undrained_ids: list[str] = []
-                wait_events: dict[str, asyncio.Event] = {}
-                for req_id in expected_preempted:
-                    if req_id not in self._inflight_reqs:
-                        drained_ids.append(req_id)
+                wait_events: dict[str, tuple[str, asyncio.Event]] = {}
+                for rid, dispatch_id in expected_preempted:
+                    if dispatch_id not in self._inflight_by_dispatch:
+                        drained_ids.append(_client_id_for(dispatch_id))
                     else:
                         ev = asyncio.Event()
-                        self._drain_events[req_id] = ev
-                        wait_events[req_id] = ev
+                        self._drain_events[dispatch_id] = ev
+                        wait_events[dispatch_id] = (rid, ev)
 
                 if wait_events:
                     deadline = time.monotonic() + self.config.pause_drain_timeout_sec
-                    for req_id, ev in wait_events.items():
+                    for dispatch_id, (rid, ev) in wait_events.items():
                         rem = max(0.0, deadline - time.monotonic())
                         try:
                             await asyncio.wait_for(ev.wait(), timeout=rem)
-                            drained_ids.append(req_id)
+                            drained_ids.append(_client_id_for(dispatch_id))
                         except TimeoutError:
-                            self._drain_events.pop(req_id, None)
-                            if req_id not in self._inflight_reqs:
-                                drained_ids.append(req_id)
+                            self._drain_events.pop(dispatch_id, None)
+                            settled = self._fail_inflight_dispatch(
+                                dispatch_id,
+                                f"Preempted partial rollout on replica '{rid}' timed out "
+                                f"during PAUSE drain; retryable",
+                            )
+                            if settled:
+                                undrained_ids.append(_client_id_for(dispatch_id))
                             else:
-                                undrained_ids.append(req_id)
+                                # Data arrived concurrently right before timeout settlement.
+                                drained_ids.append(_client_id_for(dispatch_id))
 
                 # 3. Broadcast UPDATE_WEIGHTS to all successfully paused replicas.
                 updated_rids: list[str] = []
@@ -615,7 +764,7 @@ class ReplicaController:
                         resumed_rids.append(rid)
 
                 # 5. Fail only remaining UNRESOLVED inflight futures on failed replicas (never
-                #    touch already-delivered PREEMPTED partial rollouts).
+                #    touch already-delivered PREEMPTED partial rollouts or already-settled timeouts).
                 for rid, reason in failed_replicas.items():
                     self._mark_unhealthy(rid, reason, fail_inflight=True)
 
@@ -641,15 +790,14 @@ class ReplicaController:
                 )
             finally:
                 self._in_control_rpc.clear()
-                if not self._dispatch_locked:
-                    self._try_dispatch_queued()
+                self._try_dispatch_queued()
 
     def get_health_summary(self) -> dict[str, object]:
         return {
             "global_policy_version": self.router.global_policy_version,
             "dispatch_locked": self._dispatch_locked,
             "queued_reqs": len(self.waiting_queue),
-            "inflight_reqs": len(self._inflight_reqs),
+            "inflight_reqs": len(self._inflight_by_dispatch),
             "replicas": {
                 rid: {
                     "state": rec.state.value,

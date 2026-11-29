@@ -28,6 +28,12 @@ class QueuedRequest:
         # Smaller rollout_start_ts (older multi-turn trajectory) jumps ahead.
         return (self.req.rollout_start_ts, self.enqueue_seq)
 
+    @property
+    def deadline_ts(self) -> float | None:
+        if self.timeout_sec is None:
+            return None
+        return self.enqueue_ts + self.timeout_sec
+
     def is_expired(self, now: float) -> bool:
         return self.timeout_sec is not None and (now - self.enqueue_ts) >= self.timeout_sec
 
@@ -60,6 +66,29 @@ class PriorityWaitingQueue:
         if not self._heap:
             return None
         return heapq.heappop(self._heap)[1]
+
+    def next_deadline(self) -> float | None:
+        """Return the earliest expiration timestamp across all queued requests."""
+        earliest: float | None = None
+        for _, item in self._heap:
+            dl = item.deadline_ts
+            if dl is not None and (earliest is None or dl < earliest):
+                earliest = dl
+        return earliest
+
+    def remove_by_future(self, future: asyncio.Future[GenerateResp]) -> bool:
+        """Remove a queued entry matching future (e.g., on caller cancellation)."""
+        kept: list[tuple[tuple[float, int], QueuedRequest]] = []
+        removed = False
+        for entry in self._heap:
+            if not removed and entry[1].future is future:
+                removed = True
+            else:
+                kept.append(entry)
+        if removed:
+            heapq.heapify(kept)
+            self._heap = kept
+        return removed
 
     def pop_expired(self, now: float) -> list[QueuedRequest]:
         expired: list[QueuedRequest] = []

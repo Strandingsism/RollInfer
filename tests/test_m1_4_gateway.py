@@ -410,17 +410,25 @@ class _FaultyStubReplica:
         replica_id: str,
         tmp_path: Path,
         delay_preempt_data_sec: float = 0.0,
+        drop_preempt_data: bool = False,
         fail_update_weights: bool = False,
         drop_resume: bool = False,
         hang_step_id: bool = False,
+        data_reply_delay_sec: float | None = None,
+        data_reply_tokens: list[int] | None = None,
     ) -> None:
         self.replica_id = replica_id
         self.data_addr = f"ipc://{tmp_path / f'{replica_id}_data.sock'}"
         self.ctrl_addr = f"ipc://{tmp_path / f'{replica_id}_ctrl.sock'}"
         self.delay_preempt_data_sec = delay_preempt_data_sec
+        self.drop_preempt_data = drop_preempt_data
         self.fail_update_weights = fail_update_weights
         self.drop_resume = drop_resume
         self.hang_step_id = hang_step_id
+        self.data_reply_delay_sec = data_reply_delay_sec
+        self.data_reply_tokens = data_reply_tokens or [77]
+        self.pause_count = 0
+        self.seen_wire_req_ids: list[str] = []
         self.stop_event = threading.Event()
         self.ready_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -494,6 +502,7 @@ class _FaultyStubReplica:
                         )
                         c_sock.send_multipart([*prefix, msgspec.msgpack.encode(ack)])
                     elif isinstance(cmd, PauseCmd):
+                        self.pause_count += 1
                         state = ReplicaState.PAUSING
                         pre_ids = list(inflight.keys())
                         ack = ControlAck(
@@ -504,10 +513,12 @@ class _FaultyStubReplica:
                             policy_version=policy_ver,
                             preempted_req_ids=pre_ids,
                         )
-                        # Deliberately send Control ACK FIRST, then delay Data ZMQ response!
+                        # Deliberately send Control ACK FIRST, then delay or drop Data ZMQ response!
                         c_sock.send_multipart([*prefix, msgspec.msgpack.encode(ack)])
                         for req_id in pre_ids:
                             d_prefix, req = inflight.pop(req_id)
+                            if self.drop_preempt_data:
+                                continue
                             resp = GenerateResp(
                                 req_id=req_id,
                                 group_id=req.group_id,
@@ -570,7 +581,33 @@ class _FaultyStubReplica:
                     frames = d_sock.recv_multipart()
                     prefix, payload = frames[:-1], frames[-1]
                     req = msgspec.msgpack.decode(payload, type=GenerateReq)
-                    inflight[req.req_id] = (prefix, req)
+                    self.seen_wire_req_ids.append(req.req_id)
+                    if self.data_reply_delay_sec is not None:
+                        resp = GenerateResp(
+                            req_id=req.req_id,
+                            group_id=req.group_id,
+                            branches=[
+                                BranchOutput(
+                                    rollout_id=rid,
+                                    output_token_ids=list(self.data_reply_tokens),
+                                    sampling_logprobs=[0.0] * len(self.data_reply_tokens),
+                                    token_versions=[
+                                        TokenVersionSpan(
+                                            start_offset=0,
+                                            length=len(self.data_reply_tokens),
+                                            policy_version=policy_ver,
+                                        )
+                                    ],
+                                    finish_reason=FinishReason.LENGTH,
+                                )
+                                for rid in req.rollout_ids
+                            ],
+                        )
+                        delayed_sends.append(
+                            (time.monotonic() + self.data_reply_delay_sec, prefix, resp)
+                        )
+                    else:
+                        inflight[req.req_id] = (prefix, req)
         finally:
             d_sock.close()
             c_sock.close()
@@ -826,6 +863,368 @@ async def test_gateway_fastapi_http_end_to_end(tmp_path: Path) -> None:
             assert r_gen2.status_code == 200
             resp2 = msgspec.json.decode(r_gen2.content, type=GenerateResp)
             assert resp2.branches[0].token_versions[0].policy_version == 1
+
+            # Duplicate sync_weights at v1 over HTTP returns 409 without harming the healthy replica.
+            r_dup = await client.post(
+                "/v1/control/update_weights",
+                json={"target_policy_version": 1, "source_uri": "mem://v1"},
+            )
+            assert r_dup.status_code == 409
+            assert r_dup.json()["ok"] is False
+            assert r_dup.json()["dispatch_locked"] is False
+            assert gw.controller.router.replicas["http-rep"].state == ReplicaState.READY
     finally:
         await gw.close()
         rep.stop()
+
+
+async def test_gateway_duplicate_sync_weights_preserves_healthy_replicas(
+    tmp_path: Path,
+) -> None:
+    """Regression 1: repeating sync_weights(v7) at v7 must NOT PAUSE or mark replicas UNHEALTHY."""
+    cfg = _make_dory_config()
+    m0 = _init_dory(cfg, seed=920)
+    m7 = _init_dory(cfg, seed=921)
+    weight_store = {"mem://v7": _export_stacked_weights(m7)}
+    live = _LiveReplicaHandle("live-v7", tmp_path, m0, weight_store)
+    stub = _FaultyStubReplica("stub-v7", tmp_path)
+    live.start()
+    stub.start()
+
+    gw = RolloutGateway(
+        replicas=[live.endpoint, stub.endpoint],
+        config=GatewayConfig(control_rpc_timeout_sec=2.0, health_interval_sec=10.0),
+    )
+    await gw.start()
+    try:
+        r_ok = await gw.sync_weights(target_version=7, source_uri="mem://v7")
+        assert r_ok.ok and r_ok.global_version == 7
+        assert stub.pause_count == 1
+
+        # Re-invoking with target_version == 7 or < 7 must short-circuit BEFORE PAUSE.
+        for bad_ver in (7, 6):
+            r_dup = await gw.sync_weights(target_version=bad_ver, source_uri="mem://v7")
+            assert not r_dup.ok
+            assert r_dup.global_version == 7
+            assert not r_dup.dispatch_locked
+            assert r_dup.failed_replicas == {}
+            assert r_dup.error_msg is not None and "strictly greater" in r_dup.error_msg
+            assert stub.pause_count == 1  # Zero PAUSE commands sent!
+            assert gw.controller.router.replicas["live-v7"].state == ReplicaState.READY
+            assert gw.controller.router.replicas["stub-v7"].state == ReplicaState.READY
+
+        # Live replica still serves v7 requests cleanly after rejected duplicate sync.
+        gw.controller.router.replicas["stub-v7"].state = ReplicaState.UNHEALTHY
+        resp = await gw.generate(
+            GenerateReq(
+                req_id="post-dup-sync",
+                rollout_ids=["r0"],
+                token_ids=[1, 2, 3],
+                sampling_params=SamplingParams(max_new_tokens=2, temperature=0.0),
+            )
+        )
+        assert resp.req_id == "post-dup-sync"
+        assert resp.branches[0].token_versions[0].policy_version == 7
+    finally:
+        await gw.close()
+        live.stop()
+        stub.stop()
+
+
+async def test_gateway_req_id_queue_dedup_and_late_retry_response_isolation(
+    tmp_path: Path,
+) -> None:
+    """Regression 2:
+    (a) Duplicate req_id while queued MUST be rejected upfront without overwriting the original.
+    (b) After replica A fails and same req_id is retried on replica B, replica A's late response
+        AND a spoofed cross-replica response must be ignored; B's real response resolves the retry
+        and leaves zero residual inflight branch quota.
+    """
+    stub_a = _FaultyStubReplica(
+        "stub-a",
+        tmp_path,
+        data_reply_delay_sec=0.10,
+        data_reply_tokens=[111],
+    )
+    stub_b = _FaultyStubReplica(
+        "stub-b",
+        tmp_path,
+        data_reply_delay_sec=0.14,
+        data_reply_tokens=[222],
+    )
+    stub_a.start()
+    stub_b.start()
+
+    gw = RolloutGateway(
+        replicas=[stub_a.endpoint, stub_b.endpoint],
+        config=GatewayConfig(max_replica_branches=4, health_interval_sec=10.0),
+    )
+    await gw.start()
+    try:
+        # (a) Enqueue req_id="dup-q" while dispatch is locked; second identical req_id raises.
+        gw.controller._dispatch_locked = True
+        t_first = asyncio.create_task(
+            gw.generate(
+                GenerateReq(
+                    req_id="dup-q",
+                    rollout_ids=["d0"],
+                    token_ids=[1, 2, 3],
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                )
+            )
+        )
+        await asyncio.sleep(0.01)
+        with pytest.raises(ValueError, match="Duplicate active req_id"):
+            await gw.generate(
+                GenerateReq(
+                    req_id="dup-q",
+                    rollout_ids=["d0"],
+                    token_ids=[4, 5, 6],
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                )
+            )
+        gw.controller._dispatch_locked = False
+        gw.controller._try_dispatch_queued()
+        first_resp = await t_first
+        assert first_resp.req_id == "dup-q"
+        assert gw.controller.router.replicas["stub-a"].inflight_branches == 0
+        assert gw.controller.router.replicas["stub-b"].inflight_branches == 0
+
+        # (b) Force first attempt of req_id="retry-me" (n=2) onto stub-a, fail stub-a before its
+        #     100ms response arrives, then immediately retry req_id="retry-me" onto stub-b!
+        gw.controller.router.replicas["stub-b"].state = ReplicaState.PAUSING
+        t_attempt1 = asyncio.create_task(
+            gw.generate(
+                GenerateReq(
+                    req_id="retry-me",
+                    rollout_ids=["b0", "b1"],
+                    token_ids=[10, 20],
+                    n=2,
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert gw.controller.router.replicas["stub-a"].inflight_branches == 2
+
+        # Fail stub-a while its Data response [111] is still in-flight!
+        gw.controller._mark_unhealthy("stub-a", "injected fault", fail_inflight=True)
+        err_resp = await t_attempt1
+        assert err_resp.req_id == "retry-me"
+        assert all(b.finish_reason == FinishReason.ERROR for b in err_resp.branches)
+        assert gw.controller.router.replicas["stub-a"].inflight_branches == 0
+
+        # Bring stub-b READY and retry with the EXACT SAME client req_id="retry-me".
+        gw.controller.router.replicas["stub-b"].state = ReplicaState.READY
+        t_attempt2 = asyncio.create_task(
+            gw.generate(
+                GenerateReq(
+                    req_id="retry-me",
+                    rollout_ids=["b0", "b1"],
+                    token_ids=[10, 20],
+                    n=2,
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert gw.controller.router.replicas["stub-b"].inflight_branches == 2
+        assert len(gw.controller._inflight_by_dispatch) == 1
+        b_dispatch_id = next(iter(gw.controller._inflight_by_dispatch.keys()))
+
+        # Directly inject a cross-replica spoof bearing stub-b's dispatch_id from stub-a:
+        # source-replica check MUST reject it!
+        gw.controller._on_data_response(
+            "stub-a",
+            GenerateResp(
+                req_id=b_dispatch_id,
+                group_id=None,
+                branches=[
+                    BranchOutput(
+                        rollout_id="b0",
+                        output_token_ids=[999],
+                        sampling_logprobs=[0.0],
+                        token_versions=[
+                            TokenVersionSpan(start_offset=0, length=1, policy_version=0)
+                        ],
+                        finish_reason=FinishReason.LENGTH,
+                    ),
+                    BranchOutput(
+                        rollout_id="b1",
+                        output_token_ids=[999],
+                        sampling_logprobs=[0.0],
+                        token_versions=[
+                            TokenVersionSpan(start_offset=0, length=1, policy_version=0)
+                        ],
+                        finish_reason=FinishReason.LENGTH,
+                    ),
+                ],
+            ),
+        )
+        assert not t_attempt2.done()
+        assert gw.controller.router.replicas["stub-b"].inflight_branches == 2
+
+        # Wait for BOTH stub-a's late [111] (~100ms) and stub-b's genuine [222] (~140ms).
+        resp_retry = await asyncio.wait_for(t_attempt2, timeout=1.0)
+        assert resp_retry.req_id == "retry-me"
+        assert [b.output_token_ids for b in resp_retry.branches] == [[222], [222]]
+        assert gw.controller.router.replicas["stub-a"].inflight_branches == 0
+        assert gw.controller.router.replicas["stub-b"].inflight_branches == 0
+        assert len(gw.controller._inflight_by_dispatch) == 0
+        assert len(gw.controller._active_client_req_ids) == 0
+    finally:
+        await gw.close()
+        stub_a.stop()
+        stub_b.stop()
+
+
+async def test_gateway_queue_timeout_fires_when_all_replicas_unhealthy_or_locked(
+    tmp_path: Path,
+) -> None:
+    """Regression 3: waiting queue timeout (10ms) must trigger promptly even when all
+    replicas are UNHEALTHY, dispatch is locked, and health_interval_sec is long.
+    """
+    stub = _FaultyStubReplica("stub-dead", tmp_path)
+    stub.start()
+    gw = RolloutGateway(
+        replicas=[stub.endpoint],
+        config=GatewayConfig(
+            default_queue_timeout_sec=0.01,
+            health_interval_sec=30.0,
+        ),
+    )
+    await gw.start()
+    try:
+        gw.controller._mark_unhealthy("stub-dead", "all replicas down")
+        gw.controller._dispatch_locked = True
+
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="timed out in Gateway queue"):
+            await asyncio.wait_for(
+                gw.generate(
+                    GenerateReq(
+                        req_id="q-expire-down",
+                        rollout_ids=["qe"],
+                        token_ids=[1, 2, 3],
+                        sampling_params=SamplingParams(max_new_tokens=1),
+                    ),
+                    queue_timeout_sec=0.01,
+                ),
+                timeout=0.07,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.07
+        assert len(gw.controller.waiting_queue) == 0
+        assert "q-expire-down" not in gw.controller._active_client_req_ids
+
+        # Also verify run_health_check_once(now=future) expires queued items when 0 targets exist.
+        t_manual = asyncio.create_task(
+            gw.generate(
+                GenerateReq(
+                    req_id="q-expire-manual",
+                    rollout_ids=["qm"],
+                    token_ids=[1, 2, 3],
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                ),
+                queue_timeout_sec=5.0,
+            )
+        )
+        await asyncio.sleep(0.01)
+        await gw.run_health_check_once(now=time.monotonic() + 10.0)
+        with pytest.raises(TimeoutError):
+            await t_manual
+        assert "q-expire-manual" not in gw.controller._active_client_req_ids
+    finally:
+        await gw.close()
+        stub.stop()
+
+
+async def test_gateway_undrained_preempted_settles_with_retryable_error_and_single_quota_release(
+    tmp_path: Path,
+) -> None:
+    """Regression 4: when PAUSE ACK declares a preempted req whose Data never arrives,
+    but the replica still succeeds UPDATE_WEIGHTS + RESUME, the caller must receive a
+    retryable ERROR response and branch quota must be released exactly once.
+    """
+    stub = _FaultyStubReplica("stub-drop", tmp_path, drop_preempt_data=True)
+    stub.start()
+    gw = RolloutGateway(
+        replicas=[stub.endpoint],
+        config=GatewayConfig(
+            max_replica_branches=4,
+            control_rpc_timeout_sec=1.0,
+            pause_drain_timeout_sec=0.05,
+            health_interval_sec=10.0,
+        ),
+    )
+    await gw.start()
+    try:
+        t_lost = asyncio.create_task(
+            gw.generate(
+                GenerateReq(
+                    req_id="lost-partial",
+                    rollout_ids=["lp0", "lp1", "lp2"],
+                    token_ids=[1, 2, 3],
+                    n=3,
+                    sampling_params=SamplingParams(max_new_tokens=10),
+                )
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert gw.controller.router.replicas["stub-drop"].inflight_branches == 3
+        old_dispatch_id = next(iter(gw.controller._inflight_by_dispatch.keys()))
+
+        # Replica reports preempted_req_ids in PAUSE ACK, drops Data, yet updates & resumes v1!
+        report = await gw.sync_weights(target_version=1, source_uri="mem://v1")
+        assert report.ok is True
+        assert report.global_version == 1
+        assert report.resumed_replicas == ["stub-drop"]
+        assert report.drained_preempted_ids == []
+        assert report.undrained_preempted_ids == ["lost-partial"]
+
+        # Original caller MUST settle immediately with retryable ERROR (never hang!).
+        lost_resp = await asyncio.wait_for(t_lost, timeout=0.2)
+        assert lost_resp.req_id == "lost-partial"
+        assert len(lost_resp.branches) == 3
+        assert all(b.finish_reason == FinishReason.ERROR for b in lost_resp.branches)
+        assert lost_resp.error_msg is not None and "retryable" in lost_resp.error_msg
+
+        # Quota released exactly once and req_id freed for retry.
+        assert gw.controller.router.replicas["stub-drop"].inflight_branches == 0
+        assert len(gw.controller._inflight_by_dispatch) == 0
+        assert "lost-partial" not in gw.controller._active_client_req_ids
+
+        # Simulate a stray late Data response for old_dispatch_id arriving after timeout:
+        # must be ignored and must NOT double-release quota.
+        gw.controller._on_data_response(
+            "stub-drop",
+            GenerateResp(
+                req_id=old_dispatch_id,
+                group_id=None,
+                branches=[],
+            ),
+        )
+        assert gw.controller.router.replicas["stub-drop"].inflight_branches == 0
+
+        # Caller can immediately retry the same req_id under v1 cleanly.
+        stub.data_reply_delay_sec = 0.01
+        stub.data_reply_tokens = [42]
+        retry_resp = await asyncio.wait_for(
+            gw.generate(
+                GenerateReq(
+                    req_id="lost-partial",
+                    rollout_ids=["lp0", "lp1", "lp2"],
+                    token_ids=[1, 2, 3],
+                    n=3,
+                    sampling_params=SamplingParams(max_new_tokens=1),
+                )
+            ),
+            timeout=1.0,
+        )
+        assert retry_resp.req_id == "lost-partial"
+        assert [b.output_token_ids for b in retry_resp.branches] == [[42], [42], [42]]
+        assert retry_resp.branches[0].token_versions[0].policy_version == 1
+        assert gw.controller.router.replicas["stub-drop"].inflight_branches == 0
+    finally:
+        await gw.close()
+        stub.stop()
