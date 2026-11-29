@@ -474,6 +474,7 @@ class DoryForCausalLM(LoopModel):
             hidden_size=c.hidden_size,
             vocab_size=c.vocab_size,
             layer_specs=tuple(specs),
+            max_position_embeddings=c.max_position_embeddings,
         )
 
     def forward_prelude(

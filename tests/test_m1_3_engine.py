@@ -1120,3 +1120,235 @@ def test_regression_oob_token_rejected_upfront_and_forward_error_cleans_kv() -> 
     engine.state_pool.verify_integrity()
     for pk in engine.state_pool.pool_keys:
         assert engine.state_pool.free_page_count(pk) == engine.state_pool.get_pool_meta(pk).num_pages
+
+
+def test_regression_retracted_branch_forward_error_does_not_wedge_request() -> None:
+    """Regression 4: forward failure while resuming a retracted branch restores it instead of wedging req_id."""
+    cfg = _make_dory_config(sliding_window=16)
+    model = _init_dory(cfg, dtype=torch.float32, seed=825)
+    engine = RolloutEngineCore(
+        model=model,
+        config=EngineConfig(page_size=4, num_pages_per_pool=32),
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )
+
+    engine.submit(
+        GenerateReq(
+            req_id="ret-err",
+            rollout_ids=["re-0", "re-1"],
+            token_ids=[1, 2, 3, 4],
+            n=2,
+            sampling_params=SamplingParams(max_new_tokens=3, temperature=1.0, seeds=[31, 32]),
+        )
+    )
+    # Run Prefill (1st token generated) then retract both branches via RETRACT_RESUME.
+    assert engine.step() == []
+    assert engine.pause(PauseCmd(cmd_id="p-re", mode=PauseMode.RETRACT_RESUME))[0].ok
+    assert engine.resume(ResumeCmd(cmd_id="r-re", new_policy_version=0)).ok
+    assert engine.scheduler.num_waiting == 2
+
+    # Inject a one-shot forward crash during retracted-branch recovery Prefill.
+    orig_forward = engine.runner.forward
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Transient recovery forward failure")
+
+    engine.runner.forward = _boom  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="Transient recovery forward failure"):
+            engine.step()
+    finally:
+        engine.runner.forward = orig_forward  # type: ignore[method-assign]
+
+    # KV pages must be 100% clean AND retracted branches must remain queued (NOT orphaned!).
+    engine.state_pool.verify_integrity()
+    assert engine.scheduler.num_running_branches == 0
+    assert engine.scheduler.num_waiting == 2
+    assert len(engine.scheduler._requests["ret-err"].retracted_branches) == 2
+
+    # Restoring forward lets the recovered branches drain cleanly and releases req_id!
+    resps = _drain_engine(engine)
+    assert len(resps) == 1
+    assert resps[0].req_id == "ret-err"
+    assert len(resps[0].branches) == 2
+    assert all(b.finish_reason == FinishReason.LENGTH and len(b.output_token_ids) == 3 for b in resps[0].branches)
+    assert engine.scheduler.num_active_requests == 0
+
+    # Reusing the same req_id after completion must succeed (was not wedged).
+    engine.submit(
+        GenerateReq(
+            req_id="ret-err",
+            rollout_ids=["re-again"],
+            token_ids=[1, 2, 3],
+            n=1,
+            sampling_params=SamplingParams(max_new_tokens=2, temperature=0.0),
+        )
+    )
+    assert engine.step() == []
+    assert engine.pause(PauseCmd(cmd_id="p-re2", mode=PauseMode.RETRACT_RESUME))[0].ok
+    assert engine.resume(ResumeCmd(cmd_id="r-re2", new_policy_version=0)).ok
+    engine.runner.forward = _boom  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError):
+            engine.step()
+    finally:
+        engine.runner.forward = orig_forward  # type: ignore[method-assign]
+    # Calling PAUSE(PREEMPT_RETURN) after crash also settles the restored branch cleanly!
+    ack_p, preempted = engine.pause(PauseCmd(cmd_id="p-clear", mode=PauseMode.PREEMPT_RETURN))
+    assert ack_p.ok and len(preempted) == 1
+    assert preempted[0].branches[0].finish_reason == FinishReason.PREEMPTED
+    assert engine.scheduler.num_active_requests == 0
+
+    engine.prefix_tree.clear_all_unlocked()
+    engine.state_pool.verify_integrity()
+
+
+def test_regression_max_position_embeddings_guard_in_enqueue_decode_and_zmq(
+    tmp_path: Path,
+) -> None:
+    """Regression 5: enforce max_position_embeddings=4 at enqueue, Decode, RETRACT_RESUME, and ZMQ."""
+    cfg = DoryConfig(
+        vocab_size=64,
+        hidden_size=64,
+        num_hidden_layers=8,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=4,
+        sliding_window=4,
+        layer_types=[
+            "sliding_attention",
+            "mlp",
+            "sliding_attention",
+            "mlp",
+            "full_attention",
+            "mlp",
+            "full_attention",
+            "mlp",
+        ],
+        n_input_layers=2,
+        n_recurrent_layers=4,
+        n_output_layers=2,
+        n_recurrent_loops=2,
+        max_recurrent_loops=2,
+        recurrent_kv_cache_mode="per_loop",
+    )
+    model = _init_dory(cfg, dtype=torch.float32, seed=826)
+    engine = RolloutEngineCore(
+        model=model,
+        config=EngineConfig(replica_id="pos-limit", page_size=4, num_pages_per_pool=16),
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )
+
+    # (a) 5 legal tokens > max_position_embeddings=4 rejected upfront at submit().
+    with pytest.raises(ValueError, match="max_position_embeddings=4"):
+        engine.submit(
+            GenerateReq(
+                req_id="too-long-pos",
+                rollout_ids=["r-pos"],
+                token_ids=[1, 2, 3, 4, 5],
+                sampling_params=SamplingParams(max_new_tokens=2),
+            )
+        )
+    assert engine.scheduler.num_waiting == 0
+
+    # (b) 3 tokens + max_new_tokens=5 hits pos=4 during Decode -> settles cleanly with ERROR.
+    engine.submit(
+        GenerateReq(
+            req_id="decode-pos-overflow",
+            rollout_ids=["r-dec-pos"],
+            token_ids=[1, 2, 3],
+            sampling_params=SamplingParams(max_new_tokens=5, temperature=0.0),
+        )
+    )
+    resps_dec = _drain_engine(engine)
+    assert len(resps_dec) == 1
+    assert resps_dec[0].branches[0].finish_reason == FinishReason.ERROR
+    assert resps_dec[0].error_msg is not None and "max_position_embeddings=4" in resps_dec[0].error_msg
+    assert len(resps_dec[0].branches[0].output_token_ids) == 2
+
+    # (c) 4 tokens + RETRACT_RESUME (all_token_ids grows to 5 > 4) -> settles with ERROR on resume.
+    engine.submit(
+        GenerateReq(
+            req_id="retract-pos-overflow",
+            rollout_ids=["r-ret-pos"],
+            token_ids=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_new_tokens=3, temperature=0.0),
+        )
+    )
+    assert engine.step() == []  # Prefill runs at pos 0..3 -> valid, produces 1st token
+    assert engine.pause(PauseCmd(cmd_id="p-pos", mode=PauseMode.RETRACT_RESUME))[0].ok
+    assert engine.resume(ResumeCmd(cmd_id="r-pos", new_policy_version=0)).ok
+    resps_ret = _drain_engine(engine)
+    assert len(resps_ret) == 1
+    assert resps_ret[0].branches[0].finish_reason == FinishReason.ERROR
+    assert resps_ret[0].error_msg is not None and "max_position_embeddings=4" in resps_ret[0].error_msg
+
+    # (d) Live dual ZMQ loop survives both 5-token prompt and Decode overflow, then serves valid req!
+    data_addr = f"ipc://{tmp_path / 'pos_data.sock'}"
+    ctrl_addr = f"ipc://{tmp_path / 'pos_ctrl.sock'}"
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+    server = threading.Thread(
+        target=engine.run_zmq_loop,
+        kwargs={
+            "data_bind_addr": data_addr,
+            "control_bind_addr": ctrl_addr,
+            "stop_event": stop_event,
+            "ready_event": ready_event,
+            "poll_timeout_ms": 2,
+        },
+        daemon=True,
+    )
+    server.start()
+    assert ready_event.wait(timeout=5.0)
+
+    ctx = zmq.Context()
+    client = ctx.socket(zmq.DEALER)
+    client.setsockopt(zmq.LINGER, 0)
+    client.setsockopt(zmq.RCVTIMEO, 5000)
+    client.connect(data_addr)
+    try:
+        # 5-token prompt over ZMQ returns error response without crashing ZMQ loop!
+        client.send(
+            msgspec.msgpack.encode(
+                GenerateReq(
+                    req_id="zmq-pos-5",
+                    rollout_ids=["rz5"],
+                    token_ids=[1, 2, 3, 4, 5],
+                    sampling_params=SamplingParams(max_new_tokens=2),
+                )
+            )
+        )
+        r5 = msgspec.msgpack.decode(client.recv(), type=GenerateResp)
+        assert r5.req_id == "zmq-pos-5" and r5.error_msg is not None
+
+        # Subsequent valid 2-token request succeeds on the exact same open ZMQ sockets!
+        client.send(
+            msgspec.msgpack.encode(
+                GenerateReq(
+                    req_id="zmq-pos-ok",
+                    rollout_ids=["rz-ok"],
+                    token_ids=[1, 2],
+                    sampling_params=SamplingParams(max_new_tokens=2, temperature=0.0),
+                )
+            )
+        )
+        rok = msgspec.msgpack.decode(client.recv(), type=GenerateResp)
+        assert rok.req_id == "zmq-pos-ok" and rok.error_msg is None
+        assert rok.branches[0].finish_reason == FinishReason.LENGTH
+        assert len(rok.branches[0].output_token_ids) == 2
+    finally:
+        stop_event.set()
+        server.join(timeout=5.0)
+        client.close()
+        ctx.term()
+
+    assert not server.is_alive()
+    engine.prefix_tree.clear_all_unlocked()
+    engine.state_pool.verify_integrity()
+    for pk in engine.state_pool.pool_keys:
+        assert engine.state_pool.free_page_count(pk) == engine.state_pool.get_pool_meta(pk).num_pages

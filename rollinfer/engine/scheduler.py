@@ -180,6 +180,12 @@ class RolloutScheduler:
                 raise ValueError(
                     f"token_ids[{pos}]={tok} out of valid range [0, {vocab_size})"
                 )
+        max_pos = self.runner.state_plan.max_position_embeddings
+        if len(req.token_ids) > max_pos:
+            raise ValueError(
+                f"Prompt length {len(req.token_ids)} exceeds "
+                f"max_position_embeddings={max_pos}"
+            )
         loop_budget = (
             req.loop_budget
             if req.loop_budget is not None
@@ -398,6 +404,23 @@ class RolloutScheduler:
                 tokens = item.branch_tracker.all_token_ids
                 rollout_id = item.branch_tracker.rollout_id
                 budget = item.branch_tracker.loop_budget
+                # Guard resumed retracted branches against exceeding max_position_embeddings.
+                max_pos = self.runner.state_plan.max_position_embeddings
+                if len(tokens) > max_pos:
+                    b = item.branch_tracker
+                    item.req_tracker.retracted_branches.pop(b.branch_index, None)
+                    err_msg = (
+                        f"Retracted branch length {len(tokens)} exceeds "
+                        f"max_position_embeddings={max_pos}"
+                    )
+                    item.req_tracker.error_msg = item.req_tracker.error_msg or err_msg
+                    item.req_tracker.completed_branches[b.branch_index] = (
+                        self._make_branch_output(b, FinishReason.ERROR)
+                    )
+                    resp = self._finalize_request_if_done(item.req_tracker)
+                    if resp is not None:
+                        finished.append(resp)
+                    continue
             else:
                 tokens = item.req_tracker.req.token_ids
                 rollout_id = item.req_tracker.req.rollout_ids[0]
@@ -508,12 +531,17 @@ class RolloutScheduler:
             )
             fwd_out = self.runner.forward(batch, self.state_pool)
         except Exception:
-            # Release every staged Prefill sequence's KV pages and clean tracker bookkeeping
-            # so a forward error never leaks GPU pages or leaves orphan locks.
+            # Release every staged Prefill sequence's KV pages and restore retracted branches
+            # back into waiting_queue so their parent RequestTracker is never orphaned.
             for item, sid, _, _ in staged:
                 if self.state_pool.has_active_seq(sid):
                     self.prefix_tree.release_branch_without_commit(sid)
-                if item.branch_tracker is None:
+                if item.branch_tracker is not None:
+                    b = item.branch_tracker
+                    b.seq_id = None
+                    item.req_tracker.retracted_branches[b.branch_index] = b
+                    self._waiting.append(item)
+                else:
                     self._requests.pop(item.req_tracker.req.req_id, None)
             raise
 
@@ -746,7 +774,35 @@ class RolloutScheduler:
     def _run_decode_step(self) -> tuple[bool, list[GenerateResp]]:
         finished: list[GenerateResp] = []
 
+        max_pos = self.runner.state_plan.max_position_embeddings
+
         while self._active_branches:
+            # Terminate any branch whose next Decode position would reach max_position_embeddings
+            # BEFORE calling prepare_step() or forward().
+            pos_overflow = [
+                b
+                for b in list(self._active_branches.values())
+                if b.seq_id is not None
+                and self.state_pool.get_active_seq(b.seq_id).committed_len >= max_pos
+            ]
+            if pos_overflow:
+                for b in pos_overflow:
+                    assert b.seq_id is not None
+                    cur_len = self.state_pool.get_active_seq(b.seq_id).committed_len
+                    resp = self._finish_active_branch(
+                        b,
+                        finish_reason=FinishReason.ERROR,
+                        commit_kv=True,
+                        error_msg=(
+                            f"Next decode position {cur_len} exceeds "
+                            f"max_position_embeddings={max_pos}"
+                        ),
+                    )
+                    if resp is not None:
+                        finished.append(resp)
+                if not self._active_branches:
+                    return False, finished
+
             candidates = self._select_decode_candidates()
             prepared_ids: list[int] = []
             start_positions: list[int] = []

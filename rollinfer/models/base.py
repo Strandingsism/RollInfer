@@ -52,6 +52,7 @@ class ModelStatePlan:
     hidden_size: int
     vocab_size: int
     layer_specs: tuple[LayerStateSpec, ...]
+    max_position_embeddings: int = 8192
     num_moe_layers: int = 0
     moe_top_k: int = 0
 
