@@ -473,32 +473,62 @@ def test_decoupled_forward_and_multi_branch_sampler() -> None:
     sampler = Sampler()
     seeds = [100 + i for i in range(8)]
     params = SamplingParams(temperature=0.8, top_k=32, top_p=0.9, seeds=seeds)
-    fork_out = sampler.sample(fwd_out.logits, [SampleSpec(params=params, num_samples=8)])
+    fork_out = sampler.sample(
+        fwd_out.logits,
+        [SampleSpec(params=params, num_samples=8, return_model_logprobs=True)],
+    )
 
     toks = fork_out.token_ids[0]
-    lps = fork_out.logprobs[0]
+    samp_lps = fork_out.sampling_logprobs[0]
+    mod_lps = fork_out.model_logprobs[0]
     assert toks.shape == (8,)
-    assert lps.shape == (8,)
+    assert samp_lps.shape == (8,)
+    assert mod_lps is not None and mod_lps.shape == (8,)
 
     # Each branch i inside n=8 must exactly match sampling n=1 with seed seeds[i].
     for i, seed in enumerate(seeds):
         solo_params = SamplingParams(temperature=0.8, top_k=32, top_p=0.9, seeds=[seed])
         solo_out = sampler.sample(
-            fwd_out.logits, [SampleSpec(params=solo_params, num_samples=1)]
+            fwd_out.logits,
+            [SampleSpec(params=solo_params, num_samples=1, return_model_logprobs=True)],
         )
         assert torch.equal(toks[i : i + 1], solo_out.token_ids[0])
-        assert torch.equal(lps[i : i + 1], solo_out.logprobs[0])
+        assert torch.equal(samp_lps[i : i + 1], solo_out.sampling_logprobs[0])
+        assert solo_out.model_logprobs[0] is not None
+        assert torch.equal(mod_lps[i : i + 1], solo_out.model_logprobs[0])
 
-    # Verify greedy sampling reports argmax and exact base log_softmax.
-    greedy_out = sampler.sample(
-        fwd_out.logits,
+    # Verify strict separation on greedy T=0 with exact synthetic logits [2, 1, 0]:
+    # sampling_logprob == 0.0 (deterministic choice), model_logprob == log_softmax([2,1,0])[0].
+    toy_logits = torch.tensor([[2.0, 1.0, 0.0]], dtype=torch.float32, device=device)
+    greedy_default = sampler.sample(
+        toy_logits,
         [SampleSpec(params=SamplingParams(temperature=0.0), num_samples=3)],
     )
-    expected_tok = torch.argmax(fwd_out.logits[0]).item()
-    expected_lp = F.log_softmax(fwd_out.logits[0], dim=-1)[expected_tok].item()
-    assert greedy_out.token_ids[0].tolist() == [expected_tok] * 3
+    assert greedy_default.token_ids[0].tolist() == [0, 0, 0]
+    assert torch.equal(
+        greedy_default.sampling_logprobs[0],
+        torch.zeros((3,), dtype=torch.float32, device=device),
+    )
+    assert greedy_default.model_logprobs[0] is None
+
+    greedy_with_model_lp = sampler.sample(
+        toy_logits,
+        [
+            SampleSpec(
+                params=SamplingParams(temperature=0.0),
+                num_samples=3,
+                return_model_logprobs=True,
+            )
+        ],
+    )
+    expected_raw_lp = F.log_softmax(toy_logits[0], dim=-1)[0].item()
+    assert torch.equal(
+        greedy_with_model_lp.sampling_logprobs[0],
+        torch.zeros((3,), dtype=torch.float32, device=device),
+    )
+    assert greedy_with_model_lp.model_logprobs[0] is not None
     assert torch.allclose(
-        greedy_out.logprobs[0],
-        torch.full((3,), expected_lp, device=device),
+        greedy_with_model_lp.model_logprobs[0],
+        torch.full((3,), expected_raw_lp, device=device),
         atol=1e-6,
     )

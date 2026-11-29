@@ -16,14 +16,23 @@ class SampleSpec:
 
     params: SamplingParams
     num_samples: int = 1
+    return_model_logprobs: bool = False
 
 
 @dataclass
 class SampleOutput:
-    """Sampled tokens and exact logprobs under the applied sampling distribution."""
+    """Sampled tokens with strictly separated behavior vs raw-model logprobs.
+
+    - sampling_logprobs: exact logprob under the actually executed sampling distribution
+      (strictly 0.0 for deterministic greedy temperature==0.0; filtered & scaled
+      log_softmax for temperature > 0.0).
+    - model_logprobs: optional unscaled, unfiltered raw model log_softmax(logits)
+      at the chosen tokens (None for rows where return_model_logprobs=False).
+    """
 
     token_ids: list[torch.Tensor]  # len == B, each [num_samples] int64
-    logprobs: list[torch.Tensor]  # len == B, each [num_samples] float32
+    sampling_logprobs: list[torch.Tensor]  # len == B, each [num_samples] float32
+    model_logprobs: list[torch.Tensor | None]  # len == B, each [num_samples] float32 | None
 
 
 def _apply_top_k_top_p(
@@ -62,13 +71,18 @@ class Sampler:
         specs: list[SampleSpec],
     ) -> SampleOutput:
         if logits.ndim != 2:
-            raise ValueError(f"Expected 2D logits [B, V], got shape {tuple(logits.shape)}")
+            raise ValueError(
+                f"Expected 2D logits [B, V], got shape {tuple(logits.shape)}"
+            )
         batch_size = logits.shape[0]
         if len(specs) != batch_size:
-            raise ValueError(f"len(specs)={len(specs)} must match batch_size={batch_size}")
+            raise ValueError(
+                f"len(specs)={len(specs)} must match batch_size={batch_size}"
+            )
 
         out_tokens: list[torch.Tensor] = []
-        out_logprobs: list[torch.Tensor] = []
+        out_sampling_lps: list[torch.Tensor] = []
+        out_model_lps: list[torch.Tensor | None] = []
         device = logits.device
 
         for row_idx, spec in enumerate(specs):
@@ -78,20 +92,39 @@ class Sampler:
             row_logits = logits[row_idx].float()
 
             if spec.params.temperature == 0.0:
-                # Greedy decoding: argmax token, reporting base log_softmax at chosen token.
-                log_probs = F.log_softmax(row_logits, dim=-1)
+                # Deterministic argmax selects the chosen token with probability 1 (logprob 0.0).
                 tok = torch.argmax(row_logits, dim=-1)
-                lp = log_probs[tok]
-                out_tokens.append(tok.expand(spec.num_samples).clone())
-                out_logprobs.append(lp.expand(spec.num_samples).clone())
+                toks = tok.expand(spec.num_samples).clone().to(torch.int64)
+                samp_lps = torch.zeros(
+                    (spec.num_samples,), dtype=torch.float32, device=device
+                )
+                if spec.return_model_logprobs:
+                    raw_lp = F.log_softmax(row_logits, dim=-1)[tok]
+                    mod_lps: torch.Tensor | None = raw_lp.expand(
+                        spec.num_samples
+                    ).clone()
+                else:
+                    mod_lps = None
+                out_tokens.append(toks)
+                out_sampling_lps.append(samp_lps)
+                out_model_lps.append(mod_lps)
                 continue
 
-            scaled = row_logits / spec.params.temperature
-            filtered = _apply_top_k_top_p(
-                scaled, top_k=spec.params.top_k, top_p=spec.params.top_p
+            is_identity_dist = (
+                spec.params.temperature == 1.0
+                and spec.params.top_k == -1
+                and spec.params.top_p == 1.0
             )
-            log_probs = F.log_softmax(filtered, dim=-1)
-            probs = log_probs.exp()
+            if is_identity_dist:
+                sampling_log_dist = F.log_softmax(row_logits, dim=-1)
+            else:
+                scaled = row_logits / spec.params.temperature
+                filtered = _apply_top_k_top_p(
+                    scaled, top_k=spec.params.top_k, top_p=spec.params.top_p
+                )
+                sampling_log_dist = F.log_softmax(filtered, dim=-1)
+
+            probs = sampling_log_dist.exp()
 
             if spec.params.seeds is not None:
                 # Independent per-branch generators ensure branch i is invariant to G.
@@ -108,8 +141,23 @@ class Sampler:
                     probs, num_samples=spec.num_samples, replacement=True
                 ).to(torch.int64)
 
-            lps = log_probs.index_select(0, toks).to(torch.float32)
-            out_tokens.append(toks)
-            out_logprobs.append(lps)
+            samp_lps = sampling_log_dist.index_select(0, toks).to(torch.float32)
+            if spec.return_model_logprobs:
+                raw_log_dist = (
+                    sampling_log_dist
+                    if is_identity_dist
+                    else F.log_softmax(row_logits, dim=-1)
+                )
+                mod_lps = raw_log_dist.index_select(0, toks).to(torch.float32)
+            else:
+                mod_lps = None
 
-        return SampleOutput(token_ids=out_tokens, logprobs=out_logprobs)
+            out_tokens.append(toks)
+            out_sampling_lps.append(samp_lps)
+            out_model_lps.append(mod_lps)
+
+        return SampleOutput(
+            token_ids=out_tokens,
+            sampling_logprobs=out_sampling_lps,
+            model_logprobs=out_model_lps,
+        )

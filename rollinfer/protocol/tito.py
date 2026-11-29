@@ -59,6 +59,7 @@ class GenerateReq(msgspec.Struct, kw_only=True):
     sampling_params: SamplingParams = msgspec.field(default_factory=SamplingParams)
     loop_budget: int | None = None
     return_routing_trace: bool = False
+    return_model_logprobs: bool = False
     deterministic: bool = True
 
     def validate(self) -> None:
@@ -80,9 +81,12 @@ class BranchOutput(msgspec.Struct, kw_only=True):
 
     rollout_id: str
     output_token_ids: list[int]
+    # Exact logprob under the actual applied sampling distribution (0.0 for greedy T=0).
     sampling_logprobs: list[float]
     token_versions: list[TokenVersionSpan]
     finish_reason: FinishReason
+    # Optional raw unscaled model log_softmax(logits) when return_model_logprobs=True.
+    model_logprobs: list[float] | None = None
     # Optional serialized int16 array for branch-private tokens:
     # shape [len(output_token_ids), num_moe_layers, num_passes, top_k]
     branch_routing_trace: bytes | None = None

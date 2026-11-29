@@ -39,6 +39,7 @@ def test_tito_req_resp_roundtrip() -> None:
         ),
         loop_budget=2,
         return_routing_trace=True,
+        return_model_logprobs=True,
     )
     req.validate()
 
@@ -54,7 +55,8 @@ def test_tito_req_resp_roundtrip() -> None:
             BranchOutput(
                 rollout_id="r-0",
                 output_token_ids=[5, 6],
-                sampling_logprobs=[-0.5, -1.2],
+                sampling_logprobs=[0.0, -1.2],
+                model_logprobs=[-0.4076, -1.1],
                 token_versions=[TokenVersionSpan(start_offset=0, length=2, policy_version=3)],
                 finish_reason=FinishReason.STOP,
                 branch_routing_trace=b"\x05\x06",
