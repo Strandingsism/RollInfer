@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rollinfer"
+version = "0.1.0"
+description = "RL/Agentic post-training native inference engine with first-class Looped Transformer support"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.14",
+    "triton>=3.8,<3.9",
+    "einops>=0.8",
+    "numpy>=2.0",
+    "ninja>=1.13.2",
+    "transformers>=5.23.0",
+    "safetensors>=0.8.0",
+    "msgspec>=0.19.0",
+    "pyzmq>=26.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.27.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["rollinfer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+# Pull PyTorch from the official CUDA 13.0 wheel index matching local RTX 5070 Ti setup.
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
