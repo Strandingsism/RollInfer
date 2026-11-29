@@ -17,8 +17,10 @@ def paged_attention_torch(
 ) -> torch.Tensor:
     """Deterministic PyTorch reference paged GQA attention (FP32 score/softmax accum).
 
-    Supports arbitrary ragged Prefill, Decode, GQA head grouping, and causal Sliding
-    Window Attention (window condition: 0 <= pos_q - pos_k < sliding_window).
+    For SWA layers, only physical pages covering [k_start, kv_len) where
+    k_start = max(0, min(q_pos) - sliding_window + 1) are indexed, allowing older
+    out-of-window SWA pages to be evicted (-1). Any -1 page ID encountered inside
+    the readable range raises RuntimeError loudly instead of silently indexing -1.
     """
     num_tokens, num_heads, head_dim = q.shape
     num_kv_heads = kv_view.k_cache.shape[2]
@@ -43,13 +45,27 @@ def paged_attention_torch(
         q_b = q[q_start:q_end]  # [q_len, num_heads, head_dim]
         q_pos = positions[q_start:q_end]  # [q_len]
 
-        k_pos = torch.arange(kv_len, dtype=torch.int64, device=device)
+        if sliding_window is not None:
+            min_q_pos = int(q_pos.min().item())
+            k_start = max(0, min_q_pos - sliding_window + 1)
+        else:
+            k_start = 0
+
+        k_pos = torch.arange(k_start, kv_len, dtype=torch.int64, device=device)
         logical_pages = torch.div(k_pos, page_size, rounding_mode="floor")
         offsets = k_pos % page_size
         phys_pages = kv_view.page_table[b, logical_pages].long()
 
-        k_b = kv_view.k_cache[phys_pages, offsets]  # [kv_len, num_kv_heads, head_dim]
-        v_b = kv_view.v_cache[phys_pages, offsets]  # [kv_len, num_kv_heads, head_dim]
+        # Guard explicitly against evicted (-1) pages inside the readable KV range.
+        if bool((phys_pages < 0).any().item()):
+            raise RuntimeError(
+                f"Invalid evicted KV page (-1) encountered in readable range "
+                f"[{k_start}, {kv_len}) for sequence index {b} "
+                f"(sliding_window={sliding_window})"
+            )
+
+        k_b = kv_view.k_cache[phys_pages, offsets]  # [k_span, num_kv_heads, head_dim]
+        v_b = kv_view.v_cache[phys_pages, offsets]  # [k_span, num_kv_heads, head_dim]
 
         if kv_group_size > 1:
             k_b = k_b.repeat_interleave(kv_group_size, dim=1)
@@ -58,7 +74,7 @@ def paged_attention_torch(
         # Compute attention logits and softmax in FP32 for deterministic stability.
         scores = torch.einsum("qhd,khd->hqk", q_b.float(), k_b.float()) * scale
 
-        dist = q_pos[:, None] - k_pos[None, :]  # [q_len, kv_len]
+        dist = q_pos[:, None] - k_pos[None, :]  # [q_len, k_span]
         mask = dist >= 0
         if sliding_window is not None:
             mask = mask & (dist < sliding_window)
@@ -80,7 +96,7 @@ def paged_attention(
     sliding_window: int | None = None,
     deterministic: bool = True,
 ) -> torch.Tensor:
-    """Entry point for paged attention (Phase A uses the deterministic PyTorch backend)."""
+    """Entry point for paged attention (deterministic PyTorch reference backend)."""
     _ = deterministic
     return paged_attention_torch(
         q=q,
