@@ -258,6 +258,9 @@ class DoryAttention(nn.Module):
             deterministic=deterministic,
             backend=self.attention_backend,
             token_to_seq=token_to_seq,
+            skip_host_validation=getattr(
+                kv_cache, "skip_host_attention_validation", False
+            ),
         )
         out = out.reshape(num_tokens, self.q_size)
 

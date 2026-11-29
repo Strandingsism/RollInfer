@@ -33,6 +33,7 @@ from rollinfer.protocol.control import (
     UpdateWeightsCmd,
 )
 from rollinfer.protocol.tito import GenerateReq, GenerateResp
+from rollinfer.runner.cuda_graph import CUDAGraphConfig
 from rollinfer.runner.model_runner import LoopModelRunner
 from rollinfer.runner.sampler import Sampler
 
@@ -71,6 +72,7 @@ class EngineConfig:
     ops_backend: OpsBackend = "triton"
     attention_backend: AttentionBackend = "triton"
     initial_policy_version: int = 0
+    cuda_graph: CUDAGraphConfig = CUDAGraphConfig(enabled=False)
 
 
 class RolloutEngineCore:
@@ -99,8 +101,13 @@ class RolloutEngineCore:
             model.set_ops_backend(ops_backend)
             model.set_attention_backend(attn_backend)
 
+        cg_cfg = config.cuda_graph if device.type == "cuda" else CUDAGraphConfig(enabled=False)
         self.runner = LoopModelRunner(
-            model=model, device=device, dtype=dtype, ops_backend=ops_backend
+            model=model,
+            device=device,
+            dtype=dtype,
+            ops_backend=ops_backend,
+            cuda_graph_config=cg_cfg,
         )
         self.sampler = Sampler()
         self.state_pool = StatePool(
@@ -109,7 +116,10 @@ class RolloutEngineCore:
             page_size=config.page_size,
             device=device,
             dtype=dtype,
+            max_graph_batch_size=cg_cfg.max_bucket if cg_cfg.enabled else 0,
         )
+        if cg_cfg.enabled:
+            self.runner.capture_cuda_graphs(self.state_pool)
 
         # Infer kv_mode from core layer specs (default per_loop).
         kv_mode: KVMode = "per_loop"
@@ -212,6 +222,7 @@ class RolloutEngineCore:
                 ok=True,
                 state=self._state,
                 policy_version=self._committed_policy_version,
+                preempted_req_ids=[resp.req_id for resp in emitted],
             ),
             emitted,
         )

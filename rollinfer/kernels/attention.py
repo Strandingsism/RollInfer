@@ -286,6 +286,7 @@ def paged_attention_triton(
     sliding_window: int | None = None,
     token_to_seq: torch.Tensor | None = None,
     fixed_block_n: int | None = None,
+    skip_host_validation: bool = False,
 ) -> torch.Tensor:
     """Batch-invariant fixed-block Triton PagedAttention for Bitwise Prefill/Decode parity.
 
@@ -293,6 +294,10 @@ def paged_attention_triton(
     BLOCK_N steps, yielding bitwise identical (torch.equal) outputs across full Prefill,
     chunked Prefill, single-token Decode, and full-sequence training forward for identical
     (Q, K, V, positions, dtype, BLOCK_N).
+
+    When skip_host_validation=True (used inside CUDA Graph capture/replay), host-side
+    .tolist()/.item() validation is skipped because the caller validates readable pages
+    on CPU before launching graph.replay().
     """
     if not q.is_cuda:
         return paged_attention_torch(
@@ -314,9 +319,14 @@ def paged_attention_triton(
         return torch.empty_like(q)
 
     block_n = _select_fixed_block_n(kv_view.page_size, fixed_block_n)
-    _validate_readable_pages(positions, kv_view, query_start_loc, sliding_window)
+    if not skip_host_validation:
+        _validate_readable_pages(positions, kv_view, query_start_loc, sliding_window)
 
     if token_to_seq is None:
+        if skip_host_validation:
+            raise ValueError(
+                "token_to_seq must be pre-supplied when skip_host_validation=True"
+            )
         q_starts = query_start_loc.tolist()
         t2s_list: list[int] = []
         for b in range(len(q_starts) - 1):
@@ -382,6 +392,7 @@ def paged_attention(
     backend: AttentionBackend = "torch",
     token_to_seq: torch.Tensor | None = None,
     fixed_block_n: int | None = None,
+    skip_host_validation: bool = False,
 ) -> torch.Tensor:
     """Dispatch paged GQA attention to PyTorch reference or fixed-block Triton kernel."""
     _ = deterministic
@@ -404,5 +415,6 @@ def paged_attention(
             sliding_window=sliding_window,
             token_to_seq=token_to_seq,
             fixed_block_n=fixed_block_n,
+            skip_host_validation=skip_host_validation,
         )
     raise ValueError(f"Unsupported attention backend: {backend}")

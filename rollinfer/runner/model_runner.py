@@ -10,6 +10,7 @@ import torch
 from rollinfer.kernels.dory_ops import OpsBackend
 from rollinfer.kernels.loop_ops import scatter_rows
 from rollinfer.models.base import LoopModel
+from rollinfer.runner.cuda_graph import CUDAGraphConfig, SegmentedDecodeCUDAGraph
 from rollinfer.runner.forward_batch import ForwardBatch, KVStateAccessor, PassContext
 
 
@@ -29,6 +30,7 @@ class LoopModelRunner:
         device: torch.device,
         dtype: torch.dtype,
         ops_backend: OpsBackend = "torch",
+        cuda_graph_config: CUDAGraphConfig | None = None,
     ) -> None:
         self.model = model.to(device=device, dtype=dtype)
         self.model.eval()
@@ -36,6 +38,26 @@ class LoopModelRunner:
         self.dtype = dtype
         self.ops_backend = ops_backend
         self.state_plan = self.model.get_state_plan()
+        self._cuda_graph: SegmentedDecodeCUDAGraph | None = (
+            SegmentedDecodeCUDAGraph(
+                model=self.model,
+                config=cuda_graph_config,
+                device=device,
+                dtype=dtype,
+                ops_backend=ops_backend,
+            )
+            if cuda_graph_config is not None and cuda_graph_config.enabled
+            else None
+        )
+
+    @property
+    def cuda_graph_capture_count(self) -> int:
+        return self._cuda_graph.capture_count if self._cuda_graph is not None else 0
+
+    def capture_cuda_graphs(self, state_pool) -> None:
+        """Capture segmented Decode CUDA Graphs against a pre-allocated StatePool."""
+        if self._cuda_graph is not None:
+            self._cuda_graph.capture(state_pool)
 
     @torch.inference_mode()
     def forward(
@@ -44,6 +66,11 @@ class LoopModelRunner:
         kv_cache: KVStateAccessor,
     ) -> ForwardOutput:
         """Run Prelude -> Core (heterogeneous early-exit) -> Coda -> FP32 logits."""
+        if self._cuda_graph is not None and self._cuda_graph.can_execute(
+            batch, kv_cache
+        ):
+            logits = self._cuda_graph.execute_decode(batch, kv_cache)  # type: ignore[arg-type]
+            return ForwardOutput(logits=logits)
         num_tokens = batch.input_ids.shape[0]
         hidden_size = self.state_plan.hidden_size
 

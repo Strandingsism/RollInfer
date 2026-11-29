@@ -115,13 +115,25 @@ class StatePool(KVStateAccessor):
         page_size: int,
         device: torch.device,
         dtype: torch.dtype,
+        max_graph_batch_size: int = 0,
     ) -> None:
         if page_size < 1:
             raise ValueError(f"page_size must be >= 1, got {page_size}")
+        if max_graph_batch_size < 0:
+            raise ValueError(
+                f"max_graph_batch_size must be >= 0, got {max_graph_batch_size}"
+            )
         self._state_plan = state_plan
         self._page_size = page_size
         self._device = device
         self._dtype = dtype
+        # Reserve ceil(max_graph_batch_size / page_size) extra scratch pages at the tail of
+        # each KV pool so every CUDA Graph padded row owns a unique, race-free write slot.
+        self._num_scratch_pages = (
+            (max_graph_batch_size + page_size - 1) // page_size
+            if max_graph_batch_size > 0
+            else 0
+        )
 
         self._layer_specs: dict[int, LayerStateSpec] = {}
         self._pool_key_by_layer_pass: dict[tuple[int, int], PoolKey] = {}
@@ -174,14 +186,14 @@ class StatePool(KVStateAccessor):
             )
 
         for spec, eff_pass, pool_key in layer_pass_entries:
-            n_pages = self._pools[pool_key].num_pages
+            total_pages = self._pools[pool_key].num_pages + self._num_scratch_pages
             k_buf = torch.zeros(
-                (n_pages, page_size, spec.num_kv_heads, spec.head_dim),
+                (total_pages, page_size, spec.num_kv_heads, spec.head_dim),
                 dtype=dtype,
                 device=device,
             )
             v_buf = torch.zeros(
-                (n_pages, page_size, spec.num_kv_heads, spec.head_dim),
+                (total_pages, page_size, spec.num_kv_heads, spec.head_dim),
                 dtype=dtype,
                 device=device,
             )
@@ -234,6 +246,28 @@ class StatePool(KVStateAccessor):
 
     def get_pool_meta(self, pool_key: PoolKey) -> PagePoolMeta:
         return self._pools[pool_key]
+
+    @property
+    def num_scratch_pages(self) -> int:
+        return self._num_scratch_pages
+
+    def scratch_base_page(self, pool_key: PoolKey) -> int:
+        """Starting physical page ID of the dedicated CUDA Graph scratch region for pool_key."""
+        if self._num_scratch_pages <= 0:
+            raise RuntimeError(
+                "StatePool was initialized with max_graph_batch_size=0 (no scratch pages)"
+            )
+        return self._pools[pool_key].num_pages
+
+    def pool_key_for_layer_pass(self, physical_layer: int, pass_idx: int) -> PoolKey:
+        eff_pass = self._effective_pass(physical_layer, pass_idx)
+        return self._pool_key_by_layer_pass[(physical_layer, eff_pass)]
+
+    def get_layer_buffers(
+        self, physical_layer: int, pass_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        eff_pass = self._effective_pass(physical_layer, pass_idx)
+        return self._buffers[(physical_layer, eff_pass)]
 
     def get_pool_sliding_window(self, pool_key: PoolKey) -> int | None:
         return self._pools[pool_key].sliding_window

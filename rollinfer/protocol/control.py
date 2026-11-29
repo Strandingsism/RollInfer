@@ -76,3 +76,5 @@ class ControlAck(msgspec.Struct, kw_only=True):
     policy_version: int
     error_msg: str | None = None
     health: HealthSnapshot | None = None
+    # Populated on PauseCmd ACK with the exact req_ids emitted as PREEMPTED on Data ZMQ.
+    preempted_req_ids: list[str] = msgspec.field(default_factory=list)
