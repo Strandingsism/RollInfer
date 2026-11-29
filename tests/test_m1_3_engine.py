@@ -828,3 +828,295 @@ def test_dual_zmq_channels_pause_ack_ordering_update_weights_and_health(
     assert not server_thread.is_alive()
     engine.prefix_tree.clear_all_unlocked()
     engine.state_pool.verify_integrity()
+
+
+def test_regression_same_version_weight_update_rejected_and_cmd_id_idempotent() -> None:
+    """Regression 1: strictly increasing policy_version prevents mixing new weights with old KV;
+    retried UpdateWeightsCmd with the same cmd_id replays cached ACK without rewriting weights.
+    """
+    cfg = _make_dory_config(sliding_window=32)
+    model_v0 = _init_dory(cfg, dtype=torch.float32, seed=820)
+    model_v7_a = _init_dory(cfg, dtype=torch.float32, seed=821)
+    model_v7_b = _init_dory(cfg, dtype=torch.float32, seed=822)
+    w_a = _export_unstacked_hf_weights(model_v7_a)
+    w_b = _export_unstacked_hf_weights(model_v7_b)
+
+    engine = RolloutEngineCore(
+        model=model_v0,
+        config=EngineConfig(page_size=4, num_pages_per_pool=32),
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )
+    prompt = [2, 5, 8, 11, 14, 17]
+
+    # Advance v0 -> v7 with weights A and cache the 6-token prompt under v7.
+    assert engine.pause(PauseCmd(cmd_id="p0"))[0].ok
+    ack_u7 = engine.update_weights(
+        UpdateWeightsCmd(cmd_id="u-7", target_policy_version=7, source_uri="mem://a"),
+        weights=w_a,
+    )
+    assert ack_u7.ok and ack_u7.policy_version == 7
+    assert engine.resume(ResumeCmd(cmd_id="r7", new_policy_version=7)).ok
+
+    engine.submit(
+        GenerateReq(
+            req_id="v7-run",
+            rollout_ids=["r7"],
+            token_ids=prompt,
+            n=1,
+            sampling_params=SamplingParams(max_new_tokens=1, temperature=0.0),
+        )
+    )
+    tok_a = _drain_engine(engine)[0].branches[0].output_token_ids[0]
+
+    # Pause and attempt to overwrite version 7 again with different weights B -> MUST be rejected!
+    assert engine.pause(PauseCmd(cmd_id="p7"))[0].ok
+    snap_a = {k: p.detach().clone() for k, p in model_v0.named_parameters()}
+    ack_dup_ver = engine.update_weights(
+        UpdateWeightsCmd(cmd_id="u-7-overwrite", target_policy_version=7, source_uri="mem://b"),
+        weights=w_b,
+    )
+    assert not ack_dup_ver.ok and ack_dup_ver.policy_version == 7
+    for k, p in model_v0.named_parameters():
+        assert torch.equal(p.detach(), snap_a[k])
+
+    # Idempotent retry of original cmd_id="u-7" replays original ACK without touching weights!
+    def _must_not_be_called(uri: str):
+        raise AssertionError(f"weight_loader should not be called on idempotent replay: {uri}")
+
+    engine.weight_loader = _must_not_be_called
+    ack_replay = engine.update_weights(
+        UpdateWeightsCmd(cmd_id="u-7", target_policy_version=7, source_uri="mem://a")
+    )
+    assert ack_replay == ack_u7
+
+    # Reusing cmd_id="u-7" for a DIFFERENT version must fail.
+    assert not engine.update_weights(
+        UpdateWeightsCmd(cmd_id="u-7", target_policy_version=8, source_uri="mem://b"),
+        weights=w_b,
+    ).ok
+
+    # Strictly newer version 8 succeeds, flushes stale v7 KV, and matches a cold run of weights B!
+    assert engine.update_weights(
+        UpdateWeightsCmd(cmd_id="u-8", target_policy_version=8, source_uri="mem://b"),
+        weights=w_b,
+    ).ok
+    assert engine.resume(ResumeCmd(cmd_id="r8", new_policy_version=8)).ok
+    engine.submit(
+        GenerateReq(
+            req_id="v8-run",
+            rollout_ids=["r8"],
+            token_ids=prompt,
+            n=1,
+            sampling_params=SamplingParams(max_new_tokens=1, temperature=0.0),
+        )
+    )
+    tok_b_engine = _drain_engine(engine)[0].branches[0].output_token_ids[0]
+
+    cold_engine = RolloutEngineCore(
+        model=model_v7_b,
+        config=EngineConfig(page_size=4, num_pages_per_pool=32, initial_policy_version=8),
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )
+    cold_engine.submit(
+        GenerateReq(
+            req_id="cold-b",
+            rollout_ids=["rc"],
+            token_ids=prompt,
+            n=1,
+            sampling_params=SamplingParams(max_new_tokens=1, temperature=0.0),
+        )
+    )
+    tok_b_cold = _drain_engine(cold_engine)[0].branches[0].output_token_ids[0]
+    assert tok_b_engine == tok_b_cold
+    assert tok_a >= 0  # sanity check
+
+    engine.prefix_tree.clear_all_unlocked()
+    engine.state_pool.verify_integrity()
+
+
+def test_regression_zmq_duplicate_req_id_preserves_original_client_route(
+    tmp_path: Path,
+) -> None:
+    """Regression 2: duplicate req_id from client 2 returns error to client 2 without breaking client 1."""
+    cfg = _make_dory_config(sliding_window=32)
+    model = _init_dory(cfg, dtype=torch.bfloat16, seed=823)
+    engine = RolloutEngineCore(
+        model=model,
+        config=EngineConfig(replica_id="zmq-dup", page_size=4, num_pages_per_pool=64),
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+    )
+
+    data_addr = f"ipc://{tmp_path / 'dup_data.sock'}"
+    ctrl_addr = f"ipc://{tmp_path / 'dup_ctrl.sock'}"
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+
+    server = threading.Thread(
+        target=engine.run_zmq_loop,
+        kwargs={
+            "data_bind_addr": data_addr,
+            "control_bind_addr": ctrl_addr,
+            "stop_event": stop_event,
+            "ready_event": ready_event,
+            "poll_timeout_ms": 2,
+        },
+        daemon=True,
+    )
+    server.start()
+    assert ready_event.wait(timeout=5.0)
+
+    ctx = zmq.Context()
+    c1 = ctx.socket(zmq.DEALER)
+    c2 = ctx.socket(zmq.DEALER)
+    ctrl = ctx.socket(zmq.REQ)
+    for sock in (c1, c2, ctrl):
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.RCVTIMEO, 5000)
+    c1.connect(data_addr)
+    c2.connect(data_addr)
+    ctrl.connect(ctrl_addr)
+
+    try:
+        req1 = GenerateReq(
+            req_id="shared-id",
+            rollout_ids=["r1"],
+            token_ids=[1, 2, 3, 4, 5],
+            n=1,
+            sampling_params=SamplingParams(max_new_tokens=20, temperature=0.0),
+        )
+        c1.send(msgspec.msgpack.encode(req1))
+
+        # Wait until client 1's request is actively running in the engine.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            ctrl.send(msgspec.msgpack.encode(HealthCmd(cmd_id="h-dup")))
+            ack = msgspec.msgpack.decode(ctrl.recv(), type=ControlAck)
+            if ack.health is not None and ack.health.running_reqs >= 1:
+                break
+            time.sleep(0.002)
+
+        # Client 2 submits a duplicate req_id while client 1 is still running.
+        req2_dup = GenerateReq(
+            req_id="shared-id",
+            rollout_ids=["r2"],
+            token_ids=[6, 7, 8],
+            n=1,
+            sampling_params=SamplingParams(max_new_tokens=3, temperature=0.0),
+        )
+        c2.send(msgspec.msgpack.encode(req2_dup))
+
+        resp2 = msgspec.msgpack.decode(c2.recv(), type=GenerateResp)
+        assert resp2.req_id == "shared-id"
+        assert resp2.error_msg is not None and "Duplicate req_id" in resp2.error_msg
+        assert resp2.branches == []
+
+        # Client 1 MUST still receive its complete 20-token response without timing out!
+        resp1 = msgspec.msgpack.decode(c1.recv(), type=GenerateResp)
+        assert resp1.req_id == "shared-id"
+        assert resp1.error_msg is None
+        assert len(resp1.branches) == 1
+        assert resp1.branches[0].finish_reason == FinishReason.LENGTH
+        assert len(resp1.branches[0].output_token_ids) == 20
+    finally:
+        stop_event.set()
+        server.join(timeout=5.0)
+        for sock in (c1, c2, ctrl):
+            sock.close()
+        ctx.term()
+
+    assert not server.is_alive()
+    engine.prefix_tree.clear_all_unlocked()
+    engine.state_pool.verify_integrity()
+
+
+def test_regression_oob_token_rejected_upfront_and_forward_error_cleans_kv() -> None:
+    """Regression 3: out-of-range token_ids rejected at enqueue; forward errors release all KV pages."""
+    cfg = _make_dory_config(sliding_window=16)
+    model = _init_dory(cfg, dtype=torch.float32, seed=824)
+    engine = RolloutEngineCore(
+        model=model,
+        config=EngineConfig(page_size=4, num_pages_per_pool=16),
+        device=torch.device("cuda"),
+        dtype=torch.float32,
+    )
+
+    # (a) Out-of-range token IDs (== vocab_size and < 0) rejected upfront before touching KV.
+    for bad_toks in ([1, cfg.vocab_size], [-1, 2]):
+        with pytest.raises(ValueError, match="out of valid range"):
+            engine.submit(
+                GenerateReq(
+                    req_id="oob",
+                    rollout_ids=["r-oob"],
+                    token_ids=bad_toks,
+                    sampling_params=SamplingParams(max_new_tokens=2),
+                )
+            )
+    assert engine.scheduler.num_waiting == 0
+    assert engine.scheduler.num_running_branches == 0
+    for pk in engine.state_pool.pool_keys:
+        assert engine.state_pool.free_page_count(pk) == engine.state_pool.get_pool_meta(pk).num_pages
+
+    # (b) Synthetic exception during Prefill forward releases all staged KV pages cleanly.
+    orig_forward = engine.runner.forward
+
+    def _boom_forward(*args, **kwargs):
+        raise RuntimeError("Simulated GPU forward crash")
+
+    engine.submit(
+        GenerateReq(
+            req_id="prefill-crash",
+            rollout_ids=["r-pc"],
+            token_ids=[1, 2, 3, 4, 5],
+            sampling_params=SamplingParams(max_new_tokens=3),
+        )
+    )
+    engine.runner.forward = _boom_forward  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="Simulated GPU forward crash"):
+            engine.step()
+    finally:
+        engine.runner.forward = orig_forward  # type: ignore[method-assign]
+
+    assert engine.scheduler.num_waiting == 0
+    assert engine.scheduler.num_running_branches == 0
+    assert engine.scheduler.num_active_requests == 0
+    engine.state_pool.verify_integrity()
+    for pk in engine.state_pool.pool_keys:
+        assert engine.state_pool.free_page_count(pk) == engine.state_pool.get_pool_meta(pk).num_pages
+
+    # (c) Synthetic exception during Decode forward reverts reservations cleanly so seq can finish!
+    engine.submit(
+        GenerateReq(
+            req_id="decode-crash",
+            rollout_ids=["r-dc"],
+            token_ids=[1, 2, 3, 4],
+            sampling_params=SamplingParams(max_new_tokens=3, temperature=0.0),
+        )
+    )
+    # Step 1 (Prefill) succeeds cleanly.
+    assert engine.step() == []
+    assert engine.scheduler.num_running_branches == 1
+
+    # Step 2 (Decode) fails mid-forward -> must revert reservation back to committed_len == 4.
+    engine.runner.forward = _boom_forward  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="Simulated GPU forward crash"):
+            engine.step()
+    finally:
+        engine.runner.forward = orig_forward  # type: ignore[method-assign]
+
+    sid = next(iter(engine.scheduler._active_branches.keys()))
+    st = engine.state_pool.get_active_seq(sid)
+    assert st.committed_len == 4 and st.reserved_len == 4
+    engine.state_pool.verify_integrity()
+
+    # After recovery, Decode resumes cleanly to completion with zero page leak!
+    resps = _drain_engine(engine)
+    assert len(resps) == 1 and len(resps[0].branches[0].output_token_ids) == 3
+    engine.prefix_tree.clear_all_unlocked()
+    engine.state_pool.verify_integrity()
+    for pk in engine.state_pool.pool_keys:
+        assert engine.state_pool.free_page_count(pk) == engine.state_pool.get_pool_meta(pk).num_pages

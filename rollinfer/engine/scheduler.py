@@ -174,6 +174,12 @@ class RolloutScheduler:
         req.validate()
         if req.req_id in self._requests:
             raise ValueError(f"Duplicate req_id '{req.req_id}'")
+        vocab_size = self.runner.state_plan.vocab_size
+        for pos, tok in enumerate(req.token_ids):
+            if tok < 0 or tok >= vocab_size:
+                raise ValueError(
+                    f"token_ids[{pos}]={tok} out of valid range [0, {vocab_size})"
+                )
         loop_budget = (
             req.loop_budget
             if req.loop_budget is not None
@@ -476,30 +482,41 @@ class RolloutScheduler:
         if not staged:
             return False, finished
 
-        batch = ForwardBatch.from_sequences(
-            mode=BatchMode.PREFILL,
-            seq_ids=[sid for _, sid, _, _ in staged],
-            token_ids_per_seq=[toks for _, _, toks, _ in staged],
-            start_positions=[spos for _, _, _, spos in staged],
-            loop_budgets=[
-                (
-                    item.branch_tracker.loop_budget
-                    if item.branch_tracker is not None
-                    else item.req_tracker.loop_budget
-                )
-                for item, _, _, _ in staged
-            ],
-            device=self.runner.device,
-            deterministic=all(
-                (
-                    item.branch_tracker.deterministic
-                    if item.branch_tracker is not None
-                    else item.req_tracker.req.deterministic
-                )
-                for item, _, _, _ in staged
-            ),
-        )
-        fwd_out = self.runner.forward(batch, self.state_pool)
+        try:
+            batch = ForwardBatch.from_sequences(
+                mode=BatchMode.PREFILL,
+                seq_ids=[sid for _, sid, _, _ in staged],
+                token_ids_per_seq=[toks for _, _, toks, _ in staged],
+                start_positions=[spos for _, _, _, spos in staged],
+                loop_budgets=[
+                    (
+                        item.branch_tracker.loop_budget
+                        if item.branch_tracker is not None
+                        else item.req_tracker.loop_budget
+                    )
+                    for item, _, _, _ in staged
+                ],
+                device=self.runner.device,
+                deterministic=all(
+                    (
+                        item.branch_tracker.deterministic
+                        if item.branch_tracker is not None
+                        else item.req_tracker.req.deterministic
+                    )
+                    for item, _, _, _ in staged
+                ),
+            )
+            fwd_out = self.runner.forward(batch, self.state_pool)
+        except Exception:
+            # Release every staged Prefill sequence's KV pages and clean tracker bookkeeping
+            # so a forward error never leaks GPU pages or leaves orphan locks.
+            for item, sid, _, _ in staged:
+                if self.state_pool.has_active_seq(sid):
+                    self.prefix_tree.release_branch_without_commit(sid)
+                if item.branch_tracker is None:
+                    self._requests.pop(item.req_tracker.req.req_id, None)
+            raise
+
         for _, sid, _, _ in staged:
             self.state_pool.mark_step_committed(sid)
 
@@ -775,16 +792,25 @@ class RolloutScheduler:
                 )
                 continue
 
-            batch = ForwardBatch.from_sequences(
-                mode=BatchMode.DECODE,
-                seq_ids=[b.seq_id for b in candidates if b.seq_id is not None],
-                token_ids_per_seq=[[b.pending_input_token] for b in candidates],
-                start_positions=start_positions,
-                loop_budgets=[b.loop_budget for b in candidates],
-                device=self.runner.device,
-                deterministic=all(b.deterministic for b in candidates),
-            )
-            fwd_out = self.runner.forward(batch, self.state_pool)
+            try:
+                batch = ForwardBatch.from_sequences(
+                    mode=BatchMode.DECODE,
+                    seq_ids=[b.seq_id for b in candidates if b.seq_id is not None],
+                    token_ids_per_seq=[[b.pending_input_token] for b in candidates],
+                    start_positions=start_positions,
+                    loop_budgets=[b.loop_budget for b in candidates],
+                    device=self.runner.device,
+                    deterministic=all(b.deterministic for b in candidates),
+                )
+                fwd_out = self.runner.forward(batch, self.state_pool)
+            except Exception:
+                # Revert uncommitted Decode reservations on forward failure so active branches
+                # remain cleanly at committed_len == reserved_len with zero leaked pages.
+                for sid in prepared_ids:
+                    if self.state_pool.has_active_seq(sid):
+                        self.state_pool.abort_step_reservation(sid)
+                raise
+
             for sid in prepared_ids:
                 self.state_pool.mark_step_committed(sid)
 

@@ -140,6 +140,8 @@ class RolloutEngineCore:
         self._committed_policy_version: int = config.initial_policy_version
         self._weights_corrupted: bool = False
         self._last_step_id: int = 0
+        # Idempotency cache for committed UpdateWeightsCmd keyed by cmd_id.
+        self._committed_weight_acks: dict[str, tuple[int, ControlAck]] = {}
 
     @property
     def state(self) -> ReplicaState:
@@ -225,6 +227,24 @@ class RolloutEngineCore:
         - Phase 2 GPU copy failure (potentially half-written weights): transitions to UNHEALTHY
           with _weights_corrupted=True, blocking any subsequent RESUME.
         """
+        # Idempotent replay for retried UpdateWeightsCmd with the same cmd_id and version.
+        cached = self._committed_weight_acks.get(cmd.cmd_id)
+        if cached is not None:
+            cached_ver, cached_ack = cached
+            if cached_ver == cmd.target_policy_version:
+                return cached_ack
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg=(
+                    f"cmd_id='{cmd.cmd_id}' already committed version {cached_ver}, "
+                    f"cannot reuse for version {cmd.target_policy_version}"
+                ),
+            )
+
         if self._weights_corrupted or self._state == ReplicaState.UNHEALTHY:
             return ControlAck(
                 cmd_id=cmd.cmd_id,
@@ -252,7 +272,7 @@ class RolloutEngineCore:
                 policy_version=self._committed_policy_version,
                 error_msg="Cannot update weights while active GPU branches remain",
             )
-        if cmd.target_policy_version < self._committed_policy_version:
+        if cmd.target_policy_version <= self._committed_policy_version:
             return ControlAck(
                 cmd_id=cmd.cmd_id,
                 replica_id=self.config.replica_id,
@@ -260,8 +280,8 @@ class RolloutEngineCore:
                 state=self._state,
                 policy_version=self._committed_policy_version,
                 error_msg=(
-                    f"target_policy_version={cmd.target_policy_version} < "
-                    f"committed={self._committed_policy_version}"
+                    f"target_policy_version={cmd.target_policy_version} must be strictly "
+                    f"greater than committed={self._committed_policy_version}"
                 ),
             )
 
@@ -303,13 +323,15 @@ class RolloutEngineCore:
             cmd.target_policy_version, evict_stale_immediately=True
         )
         self._state = ReplicaState.PAUSING
-        return ControlAck(
+        ack = ControlAck(
             cmd_id=cmd.cmd_id,
             replica_id=self.config.replica_id,
             ok=True,
             state=self._state,
             policy_version=self._committed_policy_version,
         )
+        self._committed_weight_acks[cmd.cmd_id] = (cmd.target_policy_version, ack)
+        return ack
 
     def resume(self, cmd: ResumeCmd) -> ControlAck:
         """Resume serving ONLY if healthy, PAUSING, and version matches committed version."""
@@ -460,11 +482,9 @@ class RolloutEngineCore:
                             break
                         routing_prefix, payload = frames[:-1], frames[-1]
                         req = msgspec.msgpack.decode(payload, type=GenerateReq)
-                        req_routing[req.req_id] = routing_prefix
                         try:
                             self.submit(req)
                         except ValueError as exc:
-                            req_routing.pop(req.req_id, None)
                             err_resp = GenerateResp(
                                 req_id=req.req_id,
                                 group_id=req.group_id,
@@ -474,6 +494,10 @@ class RolloutEngineCore:
                             data_sock.send_multipart(
                                 [*routing_prefix, msgspec.msgpack.encode(err_resp)]
                             )
+                        else:
+                            # Register routing only after submit() succeeds so duplicate req_id
+                            # rejections never overwrite or delete the original client's route.
+                            req_routing[req.req_id] = routing_prefix
 
                     if self.scheduler.has_work():
                         resps = self.step()
