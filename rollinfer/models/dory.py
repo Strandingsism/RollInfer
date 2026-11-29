@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from rollinfer.kernels.attention import paged_attention
+from rollinfer.kernels.attention import AttentionBackend, paged_attention
 from rollinfer.kernels.dory_ops import OpsBackend, justnorm, slerp_alpha
 from rollinfer.kernels.loop_ops import compact_rows
 from rollinfer.models.base import (
@@ -22,6 +22,10 @@ from rollinfer.models.base import (
     StateKind,
 )
 from rollinfer.runner.forward_batch import ForwardBatch, KVStateAccessor, PassContext
+
+
+class WeightCopyError(RuntimeError):
+    """Raised when an error occurs during Phase 2 GPU weight copy (weights may be half-written)."""
 
 
 @dataclass
@@ -163,10 +167,12 @@ class DoryAttention(nn.Module):
         config: DoryConfig,
         layer_idx: int,
         ops_backend: OpsBackend = "torch",
+        attention_backend: AttentionBackend = "torch",
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.ops_backend = ops_backend
+        self.attention_backend: AttentionBackend = attention_backend
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -250,6 +256,8 @@ class DoryAttention(nn.Module):
             scale=self.scale,
             sliding_window=self.sliding_window,
             deterministic=deterministic,
+            backend=self.attention_backend,
+            token_to_seq=token_to_seq,
         )
         out = out.reshape(num_tokens, self.q_size)
 
@@ -291,10 +299,12 @@ class DoryDecoderLayer(nn.Module):
         config: DoryConfig,
         layer_idx: int,
         ops_backend: OpsBackend = "torch",
+        attention_backend: AttentionBackend = "torch",
     ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
         self.ops_backend = ops_backend
+        self.attention_backend: AttentionBackend = attention_backend
         self.is_attention = config.layer_types[layer_idx] != "mlp"
         self._alpha_scale = config.ngpt_alpha_init / config.initializer_range
         std = config.initializer_range
@@ -388,16 +398,21 @@ class DoryForCausalLM(LoopModel):
     """Three-stage Dory1.0 LoopModel implementation."""
 
     def __init__(
-        self, config: DoryConfig, ops_backend: OpsBackend = "torch"
+        self,
+        config: DoryConfig,
+        ops_backend: OpsBackend = "torch",
+        attention_backend: AttentionBackend = "torch",
     ) -> None:
         super().__init__()
         self.config = config
         self.ops_backend: OpsBackend = ops_backend
+        self.attention_backend: AttentionBackend = attention_backend
         self.backbone = DoryBackbone(config, ops_backend=ops_backend)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.lm_head.logit_scale = nn.Parameter(
             torch.full((config.vocab_size,), config.initializer_range)
         )
+        self.set_attention_backend(attention_backend)
 
     def set_ops_backend(self, backend: OpsBackend) -> None:
         """Switch operator backend ('torch' or 'triton') across all layers in-place."""
@@ -405,6 +420,13 @@ class DoryForCausalLM(LoopModel):
         for layer in self.backbone.layers:
             layer.ops_backend = backend
             layer.mixer.ops_backend = backend
+
+    def set_attention_backend(self, backend: AttentionBackend) -> None:
+        """Switch attention backend ('torch' or 'triton') across all attention layers."""
+        self.attention_backend = backend
+        for layer in self.backbone.layers:
+            if layer.is_attention:
+                layer.mixer.attention_backend = backend
 
     def get_state_plan(self) -> ModelStatePlan:
         c = self.config
@@ -535,14 +557,34 @@ class DoryForCausalLM(LoopModel):
             self.lm_head.logit_scale.float() / self.config.initializer_range
         )
 
+    def _copy_staged_weights(
+        self,
+        staged: list[tuple[str, nn.Parameter, slice | None, torch.Tensor]],
+    ) -> None:
+        """Phase 2 of in-place weight loading: copy validated tensors and sync GPU."""
+        has_cuda = False
+        for _, param, row_slice, weight in staged:
+            src = weight.to(device=param.device, dtype=param.dtype)
+            if row_slice is None:
+                param.data.copy_(src)
+            else:
+                param.data[row_slice].copy_(src)
+            if param.device.type == "cuda":
+                has_cuda = True
+        if has_cuda:
+            torch.cuda.synchronize()
+
     @torch.no_grad()
     def load_weights_inplace(
-        self, weights: Iterable[tuple[str, torch.Tensor]]
+        self,
+        weights: Iterable[tuple[str, torch.Tensor]],
+        require_complete: bool = True,
     ) -> set[str]:
-        """Overwrite weights strictly in-place, preserving parameter data_ptr() addresses.
+        """Two-stage in-place weight loader preserving parameter data_ptr() addresses.
 
-        Accepts both unstacked HF shards (q_proj/k_proj/v_proj, gate_proj/up_proj)
-        and already-stacked parameter names matching model.named_parameters().
+        Phase 1 validates every parameter name, shape, and stacked shard completeness
+        (q/k/v_proj and gate/up_proj) BEFORE mutating any GPU byte.
+        Phase 2 copies all staged tensors in-place and synchronizes CUDA.
         """
         c = self.config
         q_size = c.num_attention_heads * c.head_dim
@@ -557,10 +599,17 @@ class DoryForCausalLM(LoopModel):
             ("gate_up_proj", "gate_proj", 0, ffn_size),
             ("gate_up_proj", "up_proj", ffn_size, ffn_size),
         ]
+        required_shards_by_mod: dict[str, set[str]] = {
+            "qkv_proj": {"q_proj", "k_proj", "v_proj"},
+            "gate_up_proj": {"gate_proj", "up_proj"},
+        }
 
         params = dict(self.named_parameters())
-        loaded: set[str] = set()
+        staged: list[tuple[str, nn.Parameter, slice | None, torch.Tensor]] = []
+        covered_full: set[str] = set()
+        covered_shards: dict[str, tuple[str, set[str]]] = {}
 
+        # Phase 1: full validation and staging with zero GPU writes.
         for name, weight in weights:
             matched_shard = False
             for target_mod, shard_name, row_start, row_len in shard_specs:
@@ -572,16 +621,27 @@ class DoryForCausalLM(LoopModel):
                     raise ValueError(
                         f"Unknown mapped Dory weight '{name}' -> '{target_name}'"
                     )
+                if target_name in covered_full:
+                    raise ValueError(
+                        f"Conflicting stacked and sharded weight for '{target_name}'"
+                    )
+                _, seen_shards = covered_shards.setdefault(
+                    target_name, (target_mod, set())
+                )
+                if shard_name in seen_shards:
+                    raise ValueError(
+                        f"Duplicate shard '{shard_name}' for '{target_name}'"
+                    )
                 param = params[target_name]
                 expected_shape = (row_len, *param.shape[1:])
                 if tuple(weight.shape) != expected_shape:
                     raise ValueError(
                         f"Weight '{name}' shape {tuple(weight.shape)} != expected {expected_shape}"
                     )
-                param.data[row_start : row_start + row_len].copy_(
-                    weight.to(device=param.device, dtype=param.dtype)
+                seen_shards.add(shard_name)
+                staged.append(
+                    (name, param, slice(row_start, row_start + row_len), weight)
                 )
-                loaded.add(target_name)
                 matched_shard = True
                 break
 
@@ -590,12 +650,40 @@ class DoryForCausalLM(LoopModel):
 
             if name not in params:
                 raise ValueError(f"Unknown Dory weight parameter '{name}'")
+            if name in covered_full or name in covered_shards:
+                raise ValueError(f"Duplicate or conflicting weight for '{name}'")
             param = params[name]
             if tuple(weight.shape) != tuple(param.shape):
                 raise ValueError(
                     f"Weight '{name}' shape {tuple(weight.shape)} != expected {tuple(param.shape)}"
                 )
-            param.data.copy_(weight.to(device=param.device, dtype=param.dtype))
-            loaded.add(name)
+            covered_full.add(name)
+            staged.append((name, param, None, weight))
 
+        # Every partially-sharded stacked target must provide all of its shards.
+        for target_name, (target_mod, seen_shards) in covered_shards.items():
+            req_shards = required_shards_by_mod[target_mod]
+            missing_shards = req_shards - seen_shards
+            if missing_shards:
+                raise ValueError(
+                    f"Incomplete shards for '{target_name}': missing {sorted(missing_shards)}"
+                )
+
+        loaded = covered_full | set(covered_shards.keys())
+        if require_complete:
+            missing_params = set(params.keys()) - loaded
+            if missing_params:
+                raise ValueError(
+                    f"Incomplete Dory weight update: missing {len(missing_params)} params "
+                    f"(e.g. {sorted(missing_params)[:3]})"
+                )
+
+        # Phase 2: apply validated in-place copies and synchronize GPU.
+        # Wrap any Phase 2 failure in WeightCopyError so the engine quarantines the replica.
+        try:
+            self._copy_staged_weights(staged)
+        except Exception as exc:
+            raise WeightCopyError(
+                f"GPU weight copy failed mid-update: {exc}"
+            ) from exc
         return loaded

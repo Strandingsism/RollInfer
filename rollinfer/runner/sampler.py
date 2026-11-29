@@ -10,6 +10,22 @@ import torch.nn.functional as F
 from rollinfer.protocol.tito import SamplingParams
 
 
+def derive_step_seed(base_seed: int, gen_step: int) -> int:
+    """Deterministically mix (base_seed, gen_step) via SplitMix64 into a 63-bit seed.
+
+    Ensures consecutive decode steps draw independent pseudorandom tokens while remaining
+    100% reproducible across reruns, batch orders, and RETRACT_RESUME continuations.
+    """
+    if gen_step < 0:
+        raise ValueError(f"gen_step must be >= 0, got {gen_step}")
+    mask64 = (1 << 64) - 1
+    x = ((base_seed & mask64) + ((gen_step + 1) * 0x9E3779B97F4A7C15)) & mask64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & mask64
+    x = (x ^ (x >> 31)) & ((1 << 63) - 1)
+    return int(x)
+
+
 @dataclass(frozen=True)
 class SampleSpec:
     """Sampling request for a single logits row (num_samples=1 or n=G atomic fork)."""
@@ -17,6 +33,8 @@ class SampleSpec:
     params: SamplingParams
     num_samples: int = 1
     return_model_logprobs: bool = False
+    # Generation step offset combined with params.seeds via derive_step_seed when > 0.
+    gen_step: int = 0
 
 
 @dataclass
@@ -127,11 +145,17 @@ class Sampler:
             probs = sampling_log_dist.exp()
 
             if spec.params.seeds is not None:
-                # Independent per-branch generators ensure branch i is invariant to G.
+                # Independent per-branch generators mixed with gen_step so each step draws
+                # fresh randomness while remaining invariant to G and batch order.
                 sampled_list: list[torch.Tensor] = []
                 for seed in spec.params.seeds:
+                    effective_seed = (
+                        seed
+                        if spec.gen_step == 0
+                        else derive_step_seed(seed, spec.gen_step)
+                    )
                     gen = torch.Generator(device=device)
-                    gen.manual_seed(seed)
+                    gen.manual_seed(effective_seed)
                     sampled_list.append(
                         torch.multinomial(probs, num_samples=1, generator=gen)
                     )

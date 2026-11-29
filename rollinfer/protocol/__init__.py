@@ -3,6 +3,7 @@
 from rollinfer.protocol.control import (
     ControlAck,
     ControlCmd,
+    HealthCmd,
     HealthSnapshot,
     PauseCmd,
     PauseMode,
@@ -28,6 +29,7 @@ __all__ = [
     "FinishReason",
     "GenerateReq",
     "GenerateResp",
+    "HealthCmd",
     "HealthSnapshot",
     "PauseCmd",
     "PauseMode",

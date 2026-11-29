@@ -373,6 +373,22 @@ class StatePool(KVStateAccessor):
     def get_active_seq(self, seq_id: int) -> ActiveSeqState:
         return self._active_seqs[seq_id]
 
+    def set_active_rollout_id(self, seq_id: int, rollout_id: str) -> None:
+        """Update rollout_id on an active sequence (used by n>1 single-survivor fast path)."""
+        self._active_seqs[seq_id].rollout_id = rollout_id
+
+    def max_kv_usage_ratio(self) -> float:
+        """Return peak physical page utilization across all managed KV pools in [0.0, 1.0]."""
+        if not self._pools:
+            return 0.0
+        peak = 0.0
+        for meta in self._pools.values():
+            used = meta.num_pages - len(meta.free_pages)
+            ratio = used / meta.num_pages
+            if ratio > peak:
+                peak = ratio
+        return peak
+
     def unregister_active_seq(self, seq_id: int) -> ActiveSeqState:
         return self._active_seqs.pop(seq_id)
 

@@ -25,6 +25,8 @@ class PauseMode(StrEnum):
 class PauseCmd(msgspec.Struct, kw_only=True, tag="pause"):
     cmd_id: str
     mode: PauseMode = PauseMode.PREEMPT_RETURN
+    # When True, also return unstarted queued requests as empty PREEMPTED responses.
+    preempt_waiting: bool = False
 
 
 class ResumeCmd(msgspec.Struct, kw_only=True, tag="resume"):
@@ -48,16 +50,11 @@ class WakeCmd(msgspec.Struct, kw_only=True, tag="wake"):
     tags: list[str]
 
 
-ControlCmd = PauseCmd | ResumeCmd | UpdateWeightsCmd | SleepCmd | WakeCmd
-
-
-class ControlAck(msgspec.Struct, kw_only=True):
+class HealthCmd(msgspec.Struct, kw_only=True, tag="health"):
     cmd_id: str
-    replica_id: str
-    ok: bool
-    state: ReplicaState
-    policy_version: int
-    error_msg: str | None = None
+
+
+ControlCmd = PauseCmd | ResumeCmd | UpdateWeightsCmd | SleepCmd | WakeCmd | HealthCmd
 
 
 class HealthSnapshot(msgspec.Struct, kw_only=True):
@@ -69,3 +66,13 @@ class HealthSnapshot(msgspec.Struct, kw_only=True):
     waiting_reqs: int
     kv_usage_ratio: float
     timestamp: float
+
+
+class ControlAck(msgspec.Struct, kw_only=True):
+    cmd_id: str
+    replica_id: str
+    ok: bool
+    state: ReplicaState
+    policy_version: int
+    error_msg: str | None = None
+    health: HealthSnapshot | None = None
