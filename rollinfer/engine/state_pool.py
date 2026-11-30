@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
 
+from rollinfer.kernels.attention import write_kv_paged
 from rollinfer.models.base import LayerStateSpec, ModelStatePlan, StateKind
-from rollinfer.runner.forward_batch import KVStateAccessor, LayerKVView
+from rollinfer.runner.forward_batch import ForwardBatch, KVStateAccessor, LayerKVView
 
 # Independent physical page namespace: (state_kind, stage, effective_pass_idx).
 PoolKey = tuple[StateKind, str, int]
@@ -201,6 +203,16 @@ class StatePool(KVStateAccessor):
 
         # Optional extension slots: zero GPU allocation when unused (e.g. dense Dory).
         self._routing_table: torch.Tensor | None = None
+        self.skip_host_attention_validation: bool = False
+        self._batch_validated: bool = False
+        self._batch_q_lens: dict[int, int] = {}
+        self._batch_pos_cache: dict[
+            int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        self._batch_layout_cache: dict[
+            tuple[tuple[int, ...], int, tuple[tuple[int, ...], ...]],
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        ] = {}
         if state_plan.num_moe_layers > 0:
             # Bind companion topk_ids table to the first core/prelude pool page count.
             anchor_pages = next(iter(self._pools.values())).num_pages
@@ -584,6 +596,66 @@ class StatePool(KVStateAccessor):
 
     # --- KVStateAccessor implementation ---
 
+    @contextmanager
+    def forward_batch_context(self, batch: ForwardBatch) -> Iterator[None]:
+        """Validate readable/write pages once on CPU and deduplicate pool views across layers.
+
+        Model-agnostic: eliminates O(num_layers) GPU->CPU .item()/.tolist() syncs and
+        redundant page_table H2D transfers during Prefill and Eager Decode while preserving
+        the exact evicted-page (-1) RuntimeError guard.
+        """
+        if batch.start_positions_cpu is None or batch.seq_q_lens_cpu is None:
+            yield
+            return
+
+        page_size = self._page_size
+        q_lens_map: dict[int, int] = {}
+        for i, sid in enumerate(batch.seq_ids):
+            state = self._active_seqs[sid]
+            min_q = batch.start_positions_cpu[i]
+            q_len = batch.seq_q_lens_cpu[i]
+            q_lens_map[sid] = q_len
+            max_q = min_q + q_len - 1
+            seq_len = state.reserved_len
+
+            write_first = min_q // page_size
+            write_last = max_q // page_size
+            for pk, pages in state.pool_pages.items():
+                n_pages = len(pages)
+                window = self._pools[pk].sliding_window
+                k_start = max(0, min_q - window + 1) if window is not None else 0
+                k_end = min(max_q + 1, seq_len)
+                if k_end > k_start:
+                    first_lp = k_start // page_size
+                    last_lp = (k_end - 1) // page_size
+                    for lp in range(first_lp, last_lp + 1):
+                        if lp >= n_pages or pages[lp] < 0:
+                            raise RuntimeError(
+                                f"Invalid evicted KV page (-1) encountered in readable range "
+                                f"[{k_start}, {k_end}) for sequence index {i} "
+                                f"(sliding_window={window})"
+                            )
+                for lp in range(write_first, write_last + 1):
+                    if lp >= n_pages or pages[lp] < 0:
+                        raise RuntimeError(
+                            f"Cannot write KV into evicted/unallocated page (-1) for pool {pk}"
+                        )
+
+        prev_skip = self.skip_host_attention_validation
+        self.skip_host_attention_validation = True
+        self._batch_validated = True
+        self._batch_q_lens = q_lens_map
+        self._batch_pos_cache.clear()
+        self._batch_layout_cache.clear()
+        try:
+            yield
+        finally:
+            self.skip_host_attention_validation = prev_skip
+            self._batch_validated = False
+            self._batch_q_lens.clear()
+            self._batch_pos_cache.clear()
+            self._batch_layout_cache.clear()
+
     def get_layer_kv_view(
         self,
         physical_layer: int,
@@ -602,6 +674,64 @@ class StatePool(KVStateAccessor):
             state = self._active_seqs[sid]
             seq_pages.append(state.pool_pages[pool_key])
             seq_lens_list.append(state.reserved_len)
+
+        max_q_len: int | None = None
+        if self._batch_validated:
+            max_q_len = max((self._batch_q_lens.get(sid, 1) for sid in seq_ids), default=1)
+            pos_id = id(token_positions)
+            layout_key = tuple(tuple(p) for p in seq_pages)
+            cache_key = (seq_ids, pos_id, layout_key)
+            cached = self._batch_layout_cache.get(cache_key)
+            if cached is not None:
+                page_table, seq_lens, slot_mapping = cached
+                return LayerKVView(
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    page_size=self._page_size,
+                    page_table=page_table,
+                    slot_mapping=slot_mapping,
+                    seq_lens=seq_lens,
+                    max_q_len=max_q_len,
+                )
+
+            pos_cached = self._batch_pos_cache.get(pos_id)
+            if pos_cached is None:
+                logical_pages = torch.div(
+                    token_positions, self._page_size, rounding_mode="floor"
+                ).long()
+                page_offsets = token_positions % self._page_size
+                self._batch_pos_cache[pos_id] = (
+                    token_positions,
+                    logical_pages,
+                    page_offsets,
+                )
+            else:
+                _, logical_pages, page_offsets = pos_cached
+
+            max_pages = max(len(p) for p in seq_pages)
+            page_table_rows = [
+                p + [EVICTED_PAGE_ID] * (max_pages - len(p)) for p in seq_pages
+            ]
+            page_table = torch.tensor(
+                page_table_rows, dtype=torch.int32, device=self._device
+            )
+            seq_lens = torch.tensor(
+                seq_lens_list, dtype=torch.int32, device=self._device
+            )
+            phys_pages = page_table[token_to_seq.long(), logical_pages]
+            slot_mapping = (
+                phys_pages.to(torch.int64) * self._page_size + page_offsets
+            ).to(torch.int32)
+            self._batch_layout_cache[cache_key] = (page_table, seq_lens, slot_mapping)
+            return LayerKVView(
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_size=self._page_size,
+                page_table=page_table,
+                slot_mapping=slot_mapping,
+                seq_lens=seq_lens,
+                max_q_len=max_q_len,
+            )
 
         max_pages = max(len(p) for p in seq_pages)
         # Pad unused trailing columns with EVICTED_PAGE_ID (-1) so OOB reads fail loudly.
@@ -641,10 +771,4 @@ class StatePool(KVStateAccessor):
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> None:
-        num_kv_heads = kv_view.k_cache.shape[2]
-        head_dim = kv_view.k_cache.shape[3]
-        slots = kv_view.slot_mapping.long()
-        k_flat = kv_view.k_cache.view(-1, num_kv_heads, head_dim)
-        v_flat = kv_view.v_cache.view(-1, num_kv_heads, head_dim)
-        k_flat.index_copy_(0, slots, k.to(k_flat.dtype))
-        v_flat.index_copy_(0, slots, v.to(v_flat.dtype))
+        write_kv_paged(kv_view.k_cache, kv_view.v_cache, kv_view.slot_mapping, k, v)

@@ -892,11 +892,23 @@ class RolloutScheduler:
             samp_out = self.sampler.sample(fwd_out.logits, sample_specs)
             cur_ver = self.prefix_tree.current_policy_version
 
+            # Single batched D2H transfer across all Decode branches (replaces 2*B .item() syncs).
+            all_toks = torch.cat(samp_out.token_ids, dim=0).tolist()
+            all_slps = torch.cat(samp_out.sampling_logprobs, dim=0).tolist()
+            need_mlp = any(m is not None for m in samp_out.model_logprobs)
+            all_mlps = (
+                [
+                    float(m[0].item()) if m is not None else None
+                    for m in samp_out.model_logprobs
+                ]
+                if need_mlp
+                else None
+            )
+
             for row_idx, b in enumerate(candidates):
-                tok = int(samp_out.token_ids[row_idx][0].item())
-                slp = float(samp_out.sampling_logprobs[row_idx][0].item())
-                mod_t = samp_out.model_logprobs[row_idx]
-                mlp = float(mod_t[0].item()) if mod_t is not None else None
+                tok = int(all_toks[row_idx])
+                slp = float(all_slps[row_idx])
+                mlp = all_mlps[row_idx] if all_mlps is not None else None
 
                 b.all_token_ids.append(tok)
                 b.output_token_ids.append(tok)

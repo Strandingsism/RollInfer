@@ -26,6 +26,7 @@ class LayerKVView:
     page_table: torch.Tensor  # [B_active, max_pages] int32 in THIS KV pool
     slot_mapping: torch.Tensor  # [T_active] int32 write slots in THIS KV pool
     seq_lens: torch.Tensor  # [B_active] int32 valid KV lengths visible in THIS pool
+    max_q_len: int | None = None  # Optional CPU hint avoiding GPU->CPU sync in multi-seq Prefill
 
 
 class KVStateAccessor(Protocol):
@@ -71,6 +72,11 @@ class ForwardBatch:
     logits_indices: torch.Tensor  # [B] int32
     deterministic: bool = True
     capture_routing: bool = False
+    # Optional CPU metadata mirrors avoiding GPU->CPU .tolist() syncs on hot paths.
+    input_ids_cpu: tuple[int, ...] | None = None
+    start_positions_cpu: tuple[int, ...] | None = None
+    seq_q_lens_cpu: tuple[int, ...] | None = None
+    loop_budgets_cpu: tuple[int, ...] | None = None
 
     @classmethod
     def from_sequences(
@@ -101,6 +107,7 @@ class ForwardBatch:
         flat_token_budgets: list[int] = []
         query_start_loc: list[int] = [0]
         logits_indices: list[int] = []
+        seq_q_lens: list[int] = []
 
         cursor = 0
         for seq_idx, (toks, start_pos, budget) in enumerate(
@@ -111,6 +118,7 @@ class ForwardBatch:
             if budget < 1:
                 raise ValueError(f"loop_budget must be >= 1, got {budget}")
             seq_len = len(toks)
+            seq_q_lens.append(seq_len)
             flat_input_ids.extend(toks)
             flat_positions.extend(range(start_pos, start_pos + seq_len))
             flat_token_to_seq.extend([seq_idx] * seq_len)
@@ -119,27 +127,42 @@ class ForwardBatch:
             query_start_loc.append(cursor)
             logits_indices.append(cursor - 1)
 
+        # Pack int64 and int32 metadata into 2 batched H2D transfers instead of 7 separate copies.
+        i64_packed = torch.tensor(
+            [flat_input_ids, flat_positions], dtype=torch.int64, device=device
+        )
+        t_len = cursor
+        qsl_end = num_seqs + 1
+        t2s_end = qsl_end + t_len
+        lb_end = t2s_end + num_seqs
+        tlb_end = lb_end + t_len
+        i32_packed = torch.tensor(
+            query_start_loc
+            + flat_token_to_seq
+            + list(loop_budgets)
+            + flat_token_budgets
+            + logits_indices,
+            dtype=torch.int32,
+            device=device,
+        )
+
         return cls(
             mode=mode,
             seq_ids=tuple(seq_ids),
-            input_ids=torch.tensor(flat_input_ids, dtype=torch.int64, device=device),
-            positions=torch.tensor(flat_positions, dtype=torch.int64, device=device),
-            query_start_loc=torch.tensor(
-                query_start_loc, dtype=torch.int32, device=device
-            ),
-            token_to_seq=torch.tensor(
-                flat_token_to_seq, dtype=torch.int32, device=device
-            ),
-            loop_budgets=torch.tensor(loop_budgets, dtype=torch.int32, device=device),
-            token_loop_budgets=torch.tensor(
-                flat_token_budgets, dtype=torch.int32, device=device
-            ),
+            input_ids=i64_packed[0],
+            positions=i64_packed[1],
+            query_start_loc=i32_packed[:qsl_end],
+            token_to_seq=i32_packed[qsl_end:t2s_end],
+            loop_budgets=i32_packed[t2s_end:lb_end],
+            token_loop_budgets=i32_packed[lb_end:tlb_end],
             max_loops_in_batch=max(loop_budgets),
-            logits_indices=torch.tensor(
-                logits_indices, dtype=torch.int32, device=device
-            ),
+            logits_indices=i32_packed[tlb_end:],
             deterministic=deterministic,
             capture_routing=capture_routing,
+            input_ids_cpu=tuple(flat_input_ids),
+            start_positions_cpu=tuple(start_positions),
+            seq_q_lens_cpu=tuple(seq_q_lens),
+            loop_budgets_cpu=tuple(loop_budgets),
         )
 
 

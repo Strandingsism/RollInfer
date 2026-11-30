@@ -200,3 +200,120 @@ def test_sampler_step_seed_progression_avoids_repeated_draws() -> None:
     assert len(set(draws)) > 1
     assert derive_step_seed(42, 0) != derive_step_seed(42, 1)
     assert derive_step_seed(42, 1) != derive_step_seed(42, 2)
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("sliding_window", [None, 24])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_qtiled_prefill_and_gqa_decode_ieee_bitwise_parity(
+    head_dim: int,
+    sliding_window: int | None,
+    dtype: torch.dtype,
+) -> None:
+    """Verify Q-tiled Prefill (BM=32/16) and GQA-packed Decode (BM=16) are bitwise equal (torch.equal)."""
+    device = torch.device("cuda")
+    torch.manual_seed(123)
+    page_size = 16
+    num_heads = 8
+    num_kv_heads = 2
+    seq_len = 53  # Spans multiple pages & non-multiple-of-BM/BN tail tiles!
+    num_pages = 8
+    scale = head_dim**-0.5
+
+    q = torch.randn((seq_len, num_heads, head_dim), dtype=dtype, device=device)
+    k = torch.randn((seq_len, num_kv_heads, head_dim), dtype=dtype, device=device)
+    v = torch.randn((seq_len, num_kv_heads, head_dim), dtype=dtype, device=device)
+
+    # Non-contiguous physical page order (with evicted -1 slots outside readable SWA range on Decode).
+    phys_order = [5, 2, 7, 0]
+    k_cache = torch.zeros((num_pages, page_size, num_kv_heads, head_dim), dtype=dtype, device=device)
+    v_cache = torch.zeros_like(k_cache)
+    for pos in range(seq_len):
+        lp = pos // page_size
+        off = pos % page_size
+        k_cache[phys_order[lp], off] = k[pos]
+        v_cache[phys_order[lp], off] = v[pos]
+
+    pt = torch.tensor([phys_order], dtype=torch.int32, device=device)
+    sl = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    all_pos = torch.arange(seq_len, dtype=torch.int64, device=device)
+    t2s_all = torch.zeros((seq_len,), dtype=torch.int32, device=device)
+    qsl_all = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+    view_all = LayerKVView(k_cache, v_cache, page_size, pt, all_pos.to(torch.int32), sl, max_q_len=seq_len)
+
+    # 1. Full Prefill (Q-tiled IEEE kernel)
+    out_full = paged_attention_triton(
+        q, all_pos, view_all, qsl_all, scale=scale, sliding_window=sliding_window, token_to_seq=t2s_all
+    )
+
+    # 2. Chunked Prefill (19 + 17 + 17)
+    chunks = [(0, 19), (19, 36), (36, seq_len)]
+    chunk_outs = []
+    for s0, s1 in chunks:
+        c_pos = all_pos[s0:s1]
+        c_t2s = torch.zeros((s1 - s0,), dtype=torch.int32, device=device)
+        c_qsl = torch.tensor([0, s1 - s0], dtype=torch.int32, device=device)
+        c_view = LayerKVView(k_cache, v_cache, page_size, pt, c_pos.to(torch.int32), sl, max_q_len=s1 - s0)
+        chunk_outs.append(
+            paged_attention_triton(
+                q[s0:s1], c_pos, c_view, c_qsl, scale=scale, sliding_window=sliding_window, token_to_seq=c_t2s
+            )
+        )
+    out_chunked = torch.cat(chunk_outs, dim=0)
+
+    # 3. Step-by-step Decode (GQA-head-packed IEEE kernel)
+    dec_outs = []
+    qsl_one = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    t2s_one = torch.zeros((1,), dtype=torch.int32, device=device)
+    for pos_i in range(seq_len):
+        d_pos = all_pos[pos_i : pos_i + 1]
+        d_view = LayerKVView(k_cache, v_cache, page_size, pt, d_pos.to(torch.int32), sl)
+        dec_outs.append(
+            paged_attention_triton(
+                q[pos_i : pos_i + 1], d_pos, d_view, qsl_one, scale=scale, sliding_window=sliding_window, token_to_seq=t2s_one
+            )
+        )
+    out_decode = torch.cat(dec_outs, dim=0)
+
+    # Exact bitwise equality across all three execution patterns!
+    assert torch.equal(out_full, out_chunked)
+    assert torch.equal(out_full, out_decode)
+
+    # Also check numerical accuracy vs PyTorch FP32 reference.
+    out_ref = paged_attention_torch(q, all_pos, view_all, qsl_all, scale=scale, sliding_window=sliding_window)
+    atol = 1e-4 if dtype == torch.float32 else 2e-2
+    assert torch.allclose(out_full, out_ref, atol=atol, rtol=1e-3)
+
+
+def test_sampler_fast_topp_matches_exact_logprobs_on_peaked_and_flat_logits() -> None:
+    """Verify fast top-256 short-circuit AND flat-distribution fallback match exact sampling_logprobs."""
+    from rollinfer.runner.sampler import _apply_top_k_top_p
+
+    device = torch.device("cuda")
+    torch.manual_seed(7)
+    vocab = 2048
+    # Row 0: peaked real-LLM-like logits (covered by top-256); Row 1: flat uniform (hits exact fallback).
+    row0 = torch.randn(vocab, device=device, dtype=torch.float32) * 3.0
+    row0[42] += 8.0
+    row0[99] += 7.5
+    row1 = torch.zeros(vocab, device=device, dtype=torch.float32)
+    logits = torch.stack([row0, row1], dim=0)
+
+    params0 = SamplingParams(temperature=0.8, top_p=0.95, seeds=[11, 22, 33, 44])
+    params1 = SamplingParams(temperature=0.8, top_p=0.95, seeds=[55, 66])
+    sampler = Sampler()
+    out = sampler.sample(
+        logits,
+        [
+            SampleSpec(params=params0, num_samples=4, return_model_logprobs=True, gen_step=1),
+            SampleSpec(params=params1, num_samples=2, return_model_logprobs=True, gen_step=1),
+        ],
+    )
+    for row_idx, params in enumerate((params0, params1)):
+        exact_filtered = _apply_top_k_top_p(logits[row_idx] / params.temperature, -1, params.top_p)
+        exact_log_dist = torch.nn.functional.log_softmax(exact_filtered, dim=-1)
+        exact_raw_dist = torch.nn.functional.log_softmax(logits[row_idx], dim=-1)
+        toks = out.token_ids[row_idx]
+        assert torch.allclose(out.sampling_logprobs[row_idx], exact_log_dist.index_select(0, toks), atol=1e-5)
+        assert out.model_logprobs[row_idx] is not None
+        assert torch.allclose(out.model_logprobs[row_idx], exact_raw_dist.index_select(0, toks), atol=1e-5)

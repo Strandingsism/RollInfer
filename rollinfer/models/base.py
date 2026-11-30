@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch import nn
 
+from rollinfer.kernels.loop_ops import compact_rows
+
 if TYPE_CHECKING:
+    from rollinfer.kernels.attention import AttentionBackend
+    from rollinfer.kernels.dory_ops import OpsBackend
     from rollinfer.runner.forward_batch import (
         ForwardBatch,
         KVStateAccessor,
@@ -69,8 +73,42 @@ class LoopCarry(ABC):
         """Extract hidden states [len(done_indices), hidden_size] ready for Coda."""
 
 
+class SingleTensorCarry(LoopCarry):
+    """Generic single-tensor carry for non-looped Dense models and simple recurrent models."""
+
+    def __init__(
+        self, hidden_states: torch.Tensor, ops_backend: OpsBackend = "torch"
+    ) -> None:
+        self.hidden_states = hidden_states
+        self.ops_backend: OpsBackend = ops_backend
+
+    def compact(self, keep_indices: torch.Tensor) -> SingleTensorCarry:
+        return SingleTensorCarry(
+            hidden_states=compact_rows(
+                self.hidden_states, keep_indices, backend=self.ops_backend
+            ),
+            ops_backend=self.ops_backend,
+        )
+
+    def extract_output(self, done_indices: torch.Tensor) -> torch.Tensor:
+        return compact_rows(
+            self.hidden_states, done_indices, backend=self.ops_backend
+        )
+
+
 class LoopModel(nn.Module, ABC):
     """Abstract base class for Prelude -> Core (looped) -> Coda execution."""
+
+    ops_backend: OpsBackend = "torch"
+    attention_backend: AttentionBackend = "torch"
+
+    def set_ops_backend(self, backend: OpsBackend) -> None:
+        """Switch operator backend ('torch' or 'triton') across layers in-place."""
+        self.ops_backend = backend
+
+    def set_attention_backend(self, backend: AttentionBackend) -> None:
+        """Switch attention backend ('torch' or 'triton') across attention layers."""
+        self.attention_backend = backend
 
     @abstractmethod
     def get_state_plan(self) -> ModelStatePlan:

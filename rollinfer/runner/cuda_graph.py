@@ -7,9 +7,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from rollinfer.kernels.attention import write_kv_paged
 from rollinfer.kernels.dory_ops import OpsBackend
 from rollinfer.kernels.loop_ops import compact_rows, scatter_rows
-from rollinfer.models.base import LoopModel
+from rollinfer.models.base import LoopModel, SingleTensorCarry
 from rollinfer.models.dory import DoryForCausalLM, DoryLoopCarry
 from rollinfer.runner.forward_batch import (
     BatchMode,
@@ -49,6 +50,64 @@ class CUDAGraphConfig:
         return max(self.batch_buckets) if self.batch_buckets else 0
 
 
+class _PoolGroupSlab:
+    """Contiguous GPU + pinned CPU staging slab for a group of PoolKeys updated together."""
+
+    def __init__(
+        self,
+        pool_keys: tuple[PoolKey, ...],
+        batch_cap: int,
+        max_pages_per_seq: int,
+        state_pool: StatePool,
+        device: torch.device,
+    ) -> None:
+        self.pool_keys = pool_keys
+        self.num_pools = len(pool_keys)
+        self.batch_cap = batch_cap
+        self.max_pages_per_seq = max_pages_per_seq
+        page_size = state_pool.page_size
+
+        self.windows: tuple[int | None, ...] = tuple(
+            state_pool.get_pool_sliding_window(pk) for pk in pool_keys
+        )
+        self.scratch_bases: tuple[int, ...] = tuple(
+            state_pool.scratch_base_page(pk) for pk in pool_keys
+        )
+
+        # Pre-allocate pinned host staging + contiguous GPU slab (zero per-step allocations).
+        self.pt_cpu = torch.full(
+            (self.num_pools, batch_cap, max_pages_per_seq),
+            EVICTED_PAGE_ID,
+            dtype=torch.int32,
+            pin_memory=(device.type == "cuda"),
+        )
+        self.slot_cpu = torch.empty(
+            (self.num_pools, batch_cap),
+            dtype=torch.int32,
+            pin_memory=(device.type == "cuda"),
+        )
+        self.len_cpu = torch.ones(
+            (batch_cap,),
+            dtype=torch.int32,
+            pin_memory=(device.type == "cuda"),
+        )
+
+        # Pre-populate every row with its unique scratch slot for safe warmup/capture/padding.
+        self.pt_np = self.pt_cpu.numpy()
+        self.slot_np = self.slot_cpu.numpy()
+        self.len_np = self.len_cpu.numpy()
+        for g_idx, sb in enumerate(self.scratch_bases):
+            for r in range(batch_cap):
+                sp = sb + (r // page_size)
+                so = r % page_size
+                self.pt_np[g_idx, r, 0] = sp
+                self.slot_np[g_idx, r] = sp * page_size + so
+
+        self.pt_gpu = self.pt_cpu.to(device=device)
+        self.slot_gpu = self.slot_cpu.to(device=device)
+        self.len_gpu = self.len_cpu.to(device=device)
+
+
 class _BucketBuffers:
     """Fixed-address GPU input/output tensors for one captured batch bucket B_cap."""
 
@@ -60,9 +119,19 @@ class _BucketBuffers:
         state_pool: StatePool,
         device: torch.device,
         dtype: torch.dtype,
+        pool_groups: dict[str, tuple[PoolKey, ...]],
     ) -> None:
         self.batch_cap = batch_cap
         self.max_pages_per_seq = max_pages_per_seq
+        self.input_ids_cpu = torch.zeros(
+            (batch_cap,), dtype=torch.int64, pin_memory=(device.type == "cuda")
+        )
+        self.positions_cpu = torch.zeros(
+            (batch_cap,), dtype=torch.int64, pin_memory=(device.type == "cuda")
+        )
+        self.input_ids_np = self.input_ids_cpu.numpy()
+        self.positions_np = self.positions_cpu.numpy()
+
         self.input_ids = torch.zeros((batch_cap,), dtype=torch.int64, device=device)
         self.positions = torch.zeros((batch_cap,), dtype=torch.int64, device=device)
         self.query_start_loc = torch.arange(
@@ -80,31 +149,27 @@ class _BucketBuffers:
             (batch_cap, hidden_size), dtype=dtype, device=device
         )
 
-        # Static per-PoolKey KV addressing tensors updated on host before graph.replay().
+        # Contiguous slabs grouped by stage/pass so each stage updates with 3 pinned async H2D copies.
+        self.slabs: dict[str, _PoolGroupSlab] = {}
         self.page_tables: dict[PoolKey, torch.Tensor] = {}
         self.slot_mappings: dict[PoolKey, torch.Tensor] = {}
         self.seq_lens: dict[PoolKey, torch.Tensor] = {}
-        page_size = state_pool.page_size
 
-        for pk in state_pool.pool_keys:
-            scratch_base = state_pool.scratch_base_page(pk)
-            pt = torch.full(
-                (batch_cap, max_pages_per_seq),
-                EVICTED_PAGE_ID,
-                dtype=torch.int32,
+        for g_name, pks in pool_groups.items():
+            if not pks:
+                continue
+            slab = _PoolGroupSlab(
+                pool_keys=pks,
+                batch_cap=batch_cap,
+                max_pages_per_seq=max_pages_per_seq,
+                state_pool=state_pool,
                 device=device,
             )
-            slots = torch.empty((batch_cap,), dtype=torch.int32, device=device)
-            lens = torch.ones((batch_cap,), dtype=torch.int32, device=device)
-            # Initialize every row to its unique per-row scratch slot for safe warmup/capture.
-            for r in range(batch_cap):
-                sp = scratch_base + (r // page_size)
-                so = r % page_size
-                pt[r, 0] = sp
-                slots[r] = sp * page_size + so
-            self.page_tables[pk] = pt
-            self.slot_mappings[pk] = slots
-            self.seq_lens[pk] = lens
+            self.slabs[g_name] = slab
+            for g_idx, pk in enumerate(pks):
+                self.page_tables[pk] = slab.pt_gpu[g_idx]
+                self.slot_mappings[pk] = slab.slot_gpu[g_idx]
+                self.seq_lens[pk] = slab.len_gpu
 
 
 class StaticGraphKVAccessor(KVStateAccessor):
@@ -146,13 +211,7 @@ class StaticGraphKVAccessor(KVStateAccessor):
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> None:
-        num_kv_heads = kv_view.k_cache.shape[2]
-        head_dim = kv_view.k_cache.shape[3]
-        slots = kv_view.slot_mapping.long()
-        k_flat = kv_view.k_cache.view(-1, num_kv_heads, head_dim)
-        v_flat = kv_view.v_cache.view(-1, num_kv_heads, head_dim)
-        k_flat.index_copy_(0, slots, k.to(k_flat.dtype))
-        v_flat.index_copy_(0, slots, v.to(v_flat.dtype))
+        write_kv_paged(kv_view.k_cache, kv_view.v_cache, kv_view.slot_mapping, k, v)
 
 
 class SegmentedDecodeCUDAGraph:
@@ -187,6 +246,13 @@ class SegmentedDecodeCUDAGraph:
         self._graph_pool = None
 
         self._buckets: dict[int, _BucketBuffers] = {}
+        self._single_graph_mode: bool = (
+            self.state_plan.max_loops == 1
+            and not any(spec.stage == "core" for spec in self.state_plan.layer_specs)
+        )
+        self._single_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._single_out_logits: dict[int, torch.Tensor] = {}
+
         self._prelude_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._prelude_out_state: dict[int, torch.Tensor] = {}
         self._prelude_out_input_h: dict[int, torch.Tensor] = {}
@@ -226,9 +292,9 @@ class SegmentedDecodeCUDAGraph:
             return
         if self.device.type != "cuda":
             raise RuntimeError("CUDA Graph capture requires a CUDA device")
-        if not isinstance(self.model, DoryForCausalLM):
+        if not self._single_graph_mode and not isinstance(self.model, DoryForCausalLM):
             raise NotImplementedError(
-                "SegmentedDecodeCUDAGraph currently supports DoryForCausalLM"
+                "Multi-pass SegmentedDecodeCUDAGraph currently supports DoryForCausalLM"
             )
         if state_pool.num_scratch_pages * state_pool.page_size < self.config.max_bucket:
             raise ValueError(
@@ -267,6 +333,11 @@ class SegmentedDecodeCUDAGraph:
         capture_stream = torch.cuda.Stream(device=self.device)
         torch.cuda.synchronize(self.device)
 
+        pool_groups: dict[str, tuple[PoolKey, ...]] = {
+            "prelude_coda": self._prelude_pools + self._coda_pools,
+            **{f"core_{ep}": pks for ep, pks in self._core_pools_by_pass.items()},
+        }
+
         with torch.inference_mode(), torch.cuda.stream(capture_stream):
             for b_cap in self.sorted_buckets:
                 buf = _BucketBuffers(
@@ -276,6 +347,7 @@ class SegmentedDecodeCUDAGraph:
                     state_pool=state_pool,
                     device=self.device,
                     dtype=self.dtype,
+                    pool_groups=pool_groups,
                 )
                 self._buckets[b_cap] = buf
                 static_kv = StaticGraphKVAccessor(state_pool, buf)
@@ -295,6 +367,28 @@ class SegmentedDecodeCUDAGraph:
                     logits_indices=buf.token_to_seq,
                     deterministic=True,
                 )
+
+                if self._single_graph_mode:
+                    # Single whole-step Decode CUDA Graph for non-looped Dense models.
+                    def _run_dense_step() -> torch.Tensor:
+                        carry = self.model.forward_prelude(
+                            buf.input_ids, buf.positions, dummy_batch, static_kv
+                        )
+                        assert isinstance(carry, SingleTensorCarry)
+                        h_out = self.model.forward_coda(
+                            carry.hidden_states, buf.positions, dummy_batch, static_kv
+                        )
+                        return self.model.compute_logits(h_out)
+
+                    for _ in range(self.config.warmup_iters):
+                        _ = _run_dense_step()
+                    g_single = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_single, pool=self._graph_pool):
+                        logits_single = _run_dense_step()
+                    self._single_graphs[b_cap] = g_single
+                    self._single_out_logits[b_cap] = logits_single
+                    self._capture_count += 1
+                    continue
 
                 # 1. Warmup & capture PreludeGraph[b_cap].
                 for _ in range(self.config.warmup_iters):
@@ -382,31 +476,39 @@ class SegmentedDecodeCUDAGraph:
                 return False
         return True
 
-    def _populate_pool_views(
+    def _populate_pool_group(
         self,
         buf: _BucketBuffers,
         state_pool: StatePool,
-        pool_keys: tuple[PoolKey, ...],
+        group_name: str,
         seq_ids: list[int],
         positions_list: list[int],
     ) -> None:
-        """Validate readable pages on host and copy real + unique-scratch rows into static buffers."""
+        """Validate readable pages on host and stream real + scratch rows via pinned async H2D."""
+        slab = buf.slabs.get(group_name)
+        if slab is None:
+            return
         b_active = len(seq_ids)
-        b_cap = buf.batch_cap
+        b_cap = slab.batch_cap
         page_size = state_pool.page_size
-        max_pages = buf.max_pages_per_seq
 
-        for pk in pool_keys:
-            window = state_pool.get_pool_sliding_window(pk)
-            scratch_base = state_pool.scratch_base_page(pk)
+        pt_np = slab.pt_np
+        slot_np = slab.slot_np
+        len_np = slab.len_np
 
-            pt_rows: list[list[int]] = []
-            slots: list[int] = []
-            lens: list[int] = []
+        states = [state_pool.get_active_seq(sid) for sid in seq_ids]
+        for i, st in enumerate(states):
+            len_np[i] = st.reserved_len
+        if b_active < b_cap:
+            len_np[b_active:b_cap] = 1
 
-            for i, sid in enumerate(seq_ids):
-                st = state_pool.get_active_seq(sid)
+        max_cols_used = 1
+        for g_idx, (pk, window, scratch_base) in enumerate(
+            zip(slab.pool_keys, slab.windows, slab.scratch_bases, strict=True)
+        ):
+            for i, (sid, st) in enumerate(zip(seq_ids, states, strict=True)):
                 pages = st.pool_pages[pk]
+                n_pages = len(pages)
                 seq_len = st.reserved_len
                 pos = positions_list[i]
 
@@ -416,41 +518,35 @@ class SegmentedDecodeCUDAGraph:
                 first_lp = k_start // page_size
                 last_lp = (k_end - 1) // page_size
                 for lp in range(first_lp, last_lp + 1):
-                    if lp >= len(pages) or pages[lp] < 0:
+                    if lp >= n_pages or pages[lp] < 0:
                         raise RuntimeError(
                             f"Invalid evicted KV page (-1) encountered in readable range "
                             f"[{k_start}, {k_end}) for seq_id={sid} in pool {pk}"
                         )
                 write_lp = pos // page_size
-                if write_lp >= len(pages) or pages[write_lp] < 0:
+                if write_lp >= n_pages or pages[write_lp] < 0:
                     raise RuntimeError(
                         f"Cannot write KV into evicted/unallocated page (-1) for seq_id={sid} in {pk}"
                     )
 
-                pt_rows.append(pages + [EVICTED_PAGE_ID] * (max_pages - len(pages)))
-                slots.append(pages[write_lp] * page_size + (pos % page_size))
-                lens.append(seq_len)
+                pt_np[g_idx, i, :n_pages] = pages
+                slot_np[g_idx, i] = pages[write_lp] * page_size + (pos % page_size)
+                if n_pages > max_cols_used:
+                    max_cols_used = n_pages
 
-            # Padded rows r in [b_active, b_cap): each gets its OWN UNIQUE scratch slot
-            # so write_kv (index_copy_) has zero write-write race even with >= 2 padded rows!
+            # Padded rows r in [b_active, b_cap): unique scratch slot, zero write-write race.
             for r in range(b_active, b_cap):
                 sp = scratch_base + (r // page_size)
                 so = r % page_size
-                row = [EVICTED_PAGE_ID] * max_pages
-                row[0] = sp
-                pt_rows.append(row)
-                slots.append(sp * page_size + so)
-                lens.append(1)
+                pt_np[g_idx, r, 0] = sp
+                slot_np[g_idx, r] = sp * page_size + so
 
-            buf.page_tables[pk].copy_(
-                torch.tensor(pt_rows, dtype=torch.int32, device=self.device)
-            )
-            buf.slot_mappings[pk].copy_(
-                torch.tensor(slots, dtype=torch.int32, device=self.device)
-            )
-            buf.seq_lens[pk].copy_(
-                torch.tensor(lens, dtype=torch.int32, device=self.device)
-            )
+        # Only transfer active page columns [0..max_cols_used) via pinned async DMA.
+        slab.pt_gpu[:, :, :max_cols_used].copy_(
+            slab.pt_cpu[:, :, :max_cols_used], non_blocking=True
+        )
+        slab.slot_gpu.copy_(slab.slot_cpu, non_blocking=True)
+        slab.len_gpu.copy_(slab.len_cpu, non_blocking=True)
 
     @torch.inference_mode()
     def execute_decode(
@@ -463,23 +559,39 @@ class SegmentedDecodeCUDAGraph:
         assert b_cap is not None
         buf_main = self._buckets[b_cap]
 
-        positions_all = batch.positions.tolist()
+        # Read CPU mirrors when available to avoid GPU->CPU .tolist() sync before graph launch.
+        positions_all = (
+            list(batch.start_positions_cpu)
+            if batch.start_positions_cpu is not None
+            else batch.positions.tolist()
+        )
+        if batch.input_ids_cpu is not None and batch.start_positions_cpu is not None:
+            buf_main.input_ids_np[:b_total] = batch.input_ids_cpu
+            buf_main.positions_np[:b_total] = batch.start_positions_cpu
+            if b_total < b_cap:
+                buf_main.input_ids_np[b_total:b_cap] = 0
+                buf_main.positions_np[b_total:b_cap] = 0
+            buf_main.input_ids.copy_(buf_main.input_ids_cpu, non_blocking=True)
+            buf_main.positions.copy_(buf_main.positions_cpu, non_blocking=True)
+        else:
+            buf_main.input_ids[:b_total].copy_(batch.input_ids)
+            if b_total < b_cap:
+                buf_main.input_ids[b_total:].zero_()
+            buf_main.positions[:b_total].copy_(batch.positions)
+            if b_total < b_cap:
+                buf_main.positions[b_total:].zero_()
 
-        # Populate entry inputs & Prelude + Coda pool views into buf_main.
-        buf_main.input_ids[:b_total].copy_(batch.input_ids)
-        if b_total < b_cap:
-            buf_main.input_ids[b_total:].zero_()
-        buf_main.positions[:b_total].copy_(batch.positions)
-        if b_total < b_cap:
-            buf_main.positions[b_total:].zero_()
-
-        self._populate_pool_views(
+        self._populate_pool_group(
             buf_main,
             state_pool,
-            self._prelude_pools + self._coda_pools,
+            "prelude_coda",
             seq_ids,
             positions_all,
         )
+
+        if self._single_graph_mode:
+            self._single_graphs[b_cap].replay()
+            return self._single_out_logits[b_cap][:b_total].clone()
 
         # Stage 1: Prelude graph replay.
         self._prelude_graphs[b_cap].replay()
@@ -493,7 +605,11 @@ class SegmentedDecodeCUDAGraph:
         active_seq_ids = list(seq_ids)
         active_positions_list = list(positions_all)
         active_positions_t = batch.positions
-        active_budgets = batch.loop_budgets.tolist()
+        active_budgets = (
+            list(batch.loop_budgets_cpu)
+            if batch.loop_budgets_cpu is not None
+            else batch.loop_budgets.tolist()
+        )
         active_orig_idx = list(range(b_total))
 
         # Stage 2: Per-pass Core graph replay with early-exit bucket down-shifting.
@@ -512,10 +628,10 @@ class SegmentedDecodeCUDAGraph:
                 buf_p.core_input_h_in[b_active:].zero_()
                 buf_p.positions[b_active:].zero_()
 
-            self._populate_pool_views(
+            self._populate_pool_group(
                 buf_p,
                 state_pool,
-                self._core_pools_by_pass[eff_pass],
+                f"core_{eff_pass}",
                 active_seq_ids,
                 active_positions_list,
             )

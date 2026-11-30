@@ -20,7 +20,7 @@ from rollinfer.engine.state_pool import PoolKey, StatePool
 from rollinfer.kernels.attention import AttentionBackend
 from rollinfer.kernels.dory_ops import OpsBackend
 from rollinfer.models.base import LoopModel
-from rollinfer.models.dory import DoryForCausalLM, WeightCopyError
+from rollinfer.models.layers import WeightCopyError, iter_safetensors_dir
 from rollinfer.protocol.control import (
     ControlAck,
     ControlCmd,
@@ -49,7 +49,7 @@ def default_weight_loader(source_uri: str) -> Iterable[tuple[str, torch.Tensor]]
     if not path.exists():
         raise ValueError(f"Weight source path does not exist: '{source_uri}'")
     if path.is_dir():
-        return DoryForCausalLM.iter_safetensors_dir(path)
+        return iter_safetensors_dir(path)
     if path.suffix == ".safetensors":
         return list(safetensors_load_file(str(path), device="cpu").items())
     loaded = torch.load(str(path), map_location="cpu", weights_only=True)
@@ -99,9 +99,8 @@ class RolloutEngineCore:
         attn_backend: AttentionBackend = (
             config.attention_backend if device.type == "cuda" else "torch"
         )
-        if isinstance(model, DoryForCausalLM):
-            model.set_ops_backend(ops_backend)
-            model.set_attention_backend(attn_backend)
+        model.set_ops_backend(ops_backend)
+        model.set_attention_backend(attn_backend)
 
         cg_cfg = config.cuda_graph if device.type == "cuda" else CUDAGraphConfig(enabled=False)
         self.runner = LoopModelRunner(

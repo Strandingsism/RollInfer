@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
 
 from rollinfer.kernels.dory_ops import OpsBackend
 from rollinfer.kernels.loop_ops import scatter_rows
-from rollinfer.models.base import LoopModel
+from rollinfer.models.base import LoopModel, SingleTensorCarry
 from rollinfer.runner.cuda_graph import CUDAGraphConfig, SegmentedDecodeCUDAGraph
 from rollinfer.runner.forward_batch import ForwardBatch, KVStateAccessor, PassContext
 
@@ -38,6 +39,9 @@ class LoopModelRunner:
         self.dtype = dtype
         self.ops_backend = ops_backend
         self.state_plan = self.model.get_state_plan()
+        self._has_core_layers = self.state_plan.max_loops > 1 or any(
+            spec.stage == "core" for spec in self.state_plan.layer_specs
+        )
         self._cuda_graph: SegmentedDecodeCUDAGraph | None = (
             SegmentedDecodeCUDAGraph(
                 model=self.model,
@@ -71,6 +75,19 @@ class LoopModelRunner:
         ):
             logits = self._cuda_graph.execute_decode(batch, kv_cache)  # type: ignore[arg-type]
             return ForwardOutput(logits=logits)
+        batch_ctx = (
+            kv_cache.forward_batch_context(batch)
+            if hasattr(kv_cache, "forward_batch_context")
+            else nullcontext()
+        )
+        with batch_ctx:
+            return self._forward_eager(batch, kv_cache)
+
+    def _forward_eager(
+        self,
+        batch: ForwardBatch,
+        kv_cache: KVStateAccessor,
+    ) -> ForwardOutput:
         num_tokens = batch.input_ids.shape[0]
         hidden_size = self.state_plan.hidden_size
 
@@ -81,18 +98,45 @@ class LoopModelRunner:
             kv_cache=kv_cache,
         )
 
+        # Fast path for standard non-looped Dense models (no Core layers, max_loops == 1).
+        if not self._has_core_layers:
+            if isinstance(carry, SingleTensorCarry):
+                hidden = carry.hidden_states
+            else:
+                all_idx = torch.arange(num_tokens, dtype=torch.int64, device=self.device)
+                hidden = carry.extract_output(all_idx)
+            coda_out = self.model.forward_coda(
+                hidden_states=hidden,
+                positions=batch.positions,
+                batch=batch,
+                kv_cache=kv_cache,
+            )
+            selected = coda_out.index_select(0, batch.logits_indices.long())
+            logits = self.model.compute_logits(selected)
+            return ForwardOutput(logits=logits)
+
         # Preallocate buffer that reassembles every token's post-Core hidden state
         # in the original batch order before running Coda.
         coda_inputs = torch.empty(
             (num_tokens, hidden_size), dtype=self.dtype, device=self.device
         )
 
-        q_starts = batch.query_start_loc.tolist()
         active_seq_ids = list(batch.seq_ids)
-        active_seq_q_lens = [
-            q_starts[i + 1] - q_starts[i] for i in range(len(active_seq_ids))
-        ]
-        active_seq_budgets = batch.loop_budgets.tolist()
+        if batch.seq_q_lens_cpu is not None:
+            active_seq_q_lens = list(batch.seq_q_lens_cpu)
+            q_starts = [0]
+            for ql in active_seq_q_lens:
+                q_starts.append(q_starts[-1] + ql)
+        else:
+            q_starts = batch.query_start_loc.tolist()
+            active_seq_q_lens = [
+                q_starts[i + 1] - q_starts[i] for i in range(len(active_seq_ids))
+            ]
+        active_seq_budgets = (
+            list(batch.loop_budgets_cpu)
+            if batch.loop_budgets_cpu is not None
+            else batch.loop_budgets.tolist()
+        )
         active_orig_ranges = [
             (q_starts[i], q_starts[i + 1]) for i in range(len(active_seq_ids))
         ]
