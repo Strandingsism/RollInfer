@@ -59,6 +59,21 @@ class ModelStatePlan:
     max_position_embeddings: int = 8192
     num_moe_layers: int = 0
     moe_top_k: int = 0
+    # Explicit flag indicating whether forward_core_pass performs computation.
+    # Only single-stage Dense models whose forward_core_pass is a strict identity
+    # no-op should set has_core=False.
+    has_core: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.has_core:
+            if self.max_loops != 1 or self.default_loops != 1:
+                raise ValueError(
+                    "ModelStatePlan with has_core=False requires default_loops == max_loops == 1"
+                )
+            if any(spec.stage == "core" for spec in self.layer_specs):
+                raise ValueError(
+                    "ModelStatePlan with has_core=False cannot declare stage='core' layer_specs"
+                )
 
 
 class LoopCarry(ABC):

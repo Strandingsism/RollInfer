@@ -246,10 +246,7 @@ class SegmentedDecodeCUDAGraph:
         self._graph_pool = None
 
         self._buckets: dict[int, _BucketBuffers] = {}
-        self._single_graph_mode: bool = (
-            self.state_plan.max_loops == 1
-            and not any(spec.stage == "core" for spec in self.state_plan.layer_specs)
-        )
+        self._single_graph_mode: bool = not self.state_plan.has_core
         self._single_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._single_out_logits: dict[int, torch.Tensor] = {}
 

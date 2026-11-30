@@ -317,3 +317,79 @@ def test_sampler_fast_topp_matches_exact_logprobs_on_peaked_and_flat_logits() ->
         assert torch.allclose(out.sampling_logprobs[row_idx], exact_log_dist.index_select(0, toks), atol=1e-5)
         assert out.model_logprobs[row_idx] is not None
         assert torch.allclose(out.model_logprobs[row_idx], exact_raw_dist.index_select(0, toks), atol=1e-5)
+
+
+def test_sampler_fast_top_p_isolated_from_batch_peers_with_top_k() -> None:
+    """Mixing top_k > 0 and top_p < 1 rows in one batch must never alter each other's distributions."""
+    from rollinfer.runner.sampler import _apply_top_k_top_p
+
+    device = torch.device("cuda")
+    torch.manual_seed(123)
+    vocab = 2048
+
+    # Construct a row whose top-256 sums to ~0.78 (> top_p=0.6) while leaving ~0.22 tail mass
+    # outside top-256, so erroneous top-256 renormalization would visibly shrink the top_p nucleus.
+    row_tp = torch.zeros(vocab, device=device, dtype=torch.float32)
+    row_tp[:256] = torch.linspace(3.4, 2.5, 256, device=device)
+    probs_top256 = torch.softmax(row_tp, dim=-1)[:256].sum().item()
+    assert 0.65 < probs_top256 < 0.90
+
+    # Peer rows: top_k=1, top_k=5 (peaked), and unfiltered top_k=-1/top_p=1.0.
+    row_tk1 = torch.randn(vocab, device=device, dtype=torch.float32)
+    row_tk5_peaked = torch.full((vocab,), -50.0, device=device, dtype=torch.float32)
+    row_tk5_peaked[0] = 0.0
+    row_tk5_peaked[1:5] = torch.tensor([-12.0, -13.0, -14.0, -15.0], device=device)
+    row_unfiltered = torch.randn(vocab, device=device, dtype=torch.float32)
+
+    spec_tp = SampleSpec(
+        params=SamplingParams(temperature=1.0, top_k=-1, top_p=0.6, seeds=[101, 202, 303, 404]),
+        num_samples=4,
+        return_model_logprobs=True,
+        gen_step=0,
+    )
+    spec_tk1 = SampleSpec(
+        params=SamplingParams(temperature=1.0, top_k=1, top_p=1.0, seeds=[505]),
+        num_samples=1,
+        return_model_logprobs=True,
+        gen_step=0,
+    )
+    spec_tk5 = SampleSpec(
+        params=SamplingParams(temperature=1.0, top_k=5, top_p=1.0, seeds=[606, 707]),
+        num_samples=2,
+        return_model_logprobs=True,
+        gen_step=0,
+    )
+    spec_unfiltered = SampleSpec(
+        params=SamplingParams(temperature=1.0, top_k=-1, top_p=1.0, seeds=[808]),
+        num_samples=1,
+        return_model_logprobs=True,
+        gen_step=0,
+    )
+
+    sampler = Sampler()
+    out_tp_solo = sampler.sample(row_tp.unsqueeze(0), [spec_tp])
+    out_tk5_solo = sampler.sample(row_tk5_peaked.unsqueeze(0), [spec_tk5])
+    out_mixed = sampler.sample(
+        torch.stack([row_tp, row_tk1, row_tk5_peaked, row_unfiltered], dim=0),
+        [spec_tp, spec_tk1, spec_tk5, spec_unfiltered],
+    )
+
+    # Row 0 (top_p=0.6, top_k=-1) must be bitwise identical solo vs batched with top_k=1 peer.
+    assert torch.equal(out_tp_solo.token_ids[0], out_mixed.token_ids[0])
+    assert torch.equal(out_tp_solo.sampling_logprobs[0], out_mixed.sampling_logprobs[0])
+    assert out_tp_solo.model_logprobs[0] is not None and out_mixed.model_logprobs[0] is not None
+    assert torch.equal(out_tp_solo.model_logprobs[0], out_mixed.model_logprobs[0])
+
+    # Verify exact match against full-vocab reference filtering.
+    exact_tp = torch.nn.functional.log_softmax(
+        _apply_top_k_top_p(row_tp, top_k=-1, top_p=0.6), dim=-1
+    )
+    assert torch.allclose(
+        out_mixed.sampling_logprobs[0],
+        exact_tp.index_select(0, out_mixed.token_ids[0]),
+        atol=1e-5,
+    )
+
+    # Row 2 (top_k=5, top_p=1.0) must also be unaffected by the top_p=0.6 peer.
+    assert torch.equal(out_tk5_solo.token_ids[0], out_mixed.token_ids[2])
+    assert torch.equal(out_tk5_solo.sampling_logprobs[0], out_mixed.sampling_logprobs[2])

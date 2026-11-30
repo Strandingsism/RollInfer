@@ -372,6 +372,7 @@ class QwenForCausalLM(LoopModel):
             vocab_size=c.vocab_size,
             layer_specs=specs,
             max_position_embeddings=c.max_position_embeddings,
+            has_core=False,
         )
 
     def forward_prelude(

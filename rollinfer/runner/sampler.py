@@ -248,7 +248,11 @@ class Sampler:
                 topk_probs, topk_idx = torch.topk(
                     probs_full, k=k_fast, dim=-1, sorted=True
                 )
-                topk_sums = topk_probs.sum(dim=-1).tolist()
+                # Prefix sum excluding the last slot guarantees the kept nucleus stays
+                # strictly inside [:k_fast - 1] with zero boundary-tie or FP32-sum ambiguity.
+                topk_prefix_sums = (
+                    topk_probs.sum(dim=-1) - topk_probs[:, -1]
+                ).tolist()
                 # Check tie-free top_k boundary on CPU only for rows with 0 < top_k < k_fast.
                 fast_pos: list[int] = []
                 fallback_pos: list[int] = []
@@ -272,7 +276,7 @@ class Sampler:
                         if tk > 0:
                             # Restrict sum check to top_k items; renormalized top_p always covered.
                             fast_pos.append(i)
-                        elif topk_sums[i] >= tp:
+                        elif k_fast == vocab_size or topk_prefix_sums[i] >= tp + 1e-5:
                             fast_pos.append(i)
                         else:
                             fallback_pos.append(i)
@@ -297,6 +301,11 @@ class Sampler:
                     has_tk = any(s.params.top_k > 0 for s in f_specs)
                     if has_tk:
                         col_arange = torch.arange(k_fast, device=device).unsqueeze(0)
+                        tk_row_mask = torch.tensor(
+                            [s.params.top_k > 0 for s in f_specs],
+                            dtype=torch.bool,
+                            device=device,
+                        ).unsqueeze(1)
                         tk_limits = torch.tensor(
                             [
                                 s.params.top_k if s.params.top_k > 0 else k_fast
@@ -304,21 +313,31 @@ class Sampler:
                             ],
                             device=device,
                         ).unsqueeze(1)
-                        tk_remove = col_arange >= tk_limits
+                        tk_remove = tk_row_mask & (col_arange >= tk_limits)
                         f_logits = f_logits.masked_fill(tk_remove, float("-inf"))
-                        # Recompute sorted probs within the top_k support before applying top_p.
-                        f_probs = torch.softmax(f_logits, dim=-1)
+                        # Recompute sorted probs ONLY for rows that applied top_k > 0;
+                        # top_k == -1 rows must keep full-vocab probs for exact top_p.
+                        f_probs = torch.where(
+                            tk_row_mask,
+                            torch.softmax(f_logits, dim=-1),
+                            f_probs,
+                        )
 
-                    # Apply exact nucleus top_p mask on [B_fast, k_fast].
+                    # Apply exact nucleus top_p mask only to rows with 0 < top_p < 1.
                     has_tp = any(0.0 < s.params.top_p < 1.0 for s in f_specs)
                     if has_tp:
+                        tp_row_mask = torch.tensor(
+                            [0.0 < s.params.top_p < 1.0 for s in f_specs],
+                            dtype=torch.bool,
+                            device=device,
+                        ).unsqueeze(1)
                         tp_thresh = torch.tensor(
                             [s.params.top_p for s in f_specs],
                             dtype=torch.float32,
                             device=device,
                         ).unsqueeze(1)
                         cum_p = torch.cumsum(f_probs, dim=-1)
-                        tp_remove = (cum_p - f_probs) >= tp_thresh
+                        tp_remove = tp_row_mask & ((cum_p - f_probs) >= tp_thresh)
                         tp_remove[:, 0] = False
                         f_logits = f_logits.masked_fill(tp_remove, float("-inf"))
 

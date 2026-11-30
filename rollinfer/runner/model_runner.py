@@ -39,9 +39,7 @@ class LoopModelRunner:
         self.dtype = dtype
         self.ops_backend = ops_backend
         self.state_plan = self.model.get_state_plan()
-        self._has_core_layers = self.state_plan.max_loops > 1 or any(
-            spec.stage == "core" for spec in self.state_plan.layer_specs
-        )
+        self._has_core = self.state_plan.has_core
         self._cuda_graph: SegmentedDecodeCUDAGraph | None = (
             SegmentedDecodeCUDAGraph(
                 model=self.model,
@@ -98,8 +96,8 @@ class LoopModelRunner:
             kv_cache=kv_cache,
         )
 
-        # Fast path for standard non-looped Dense models (no Core layers, max_loops == 1).
-        if not self._has_core_layers:
+        # Fast path for standard non-looped Dense models declaring has_core=False.
+        if not self._has_core:
             if isinstance(carry, SingleTensorCarry):
                 hidden = carry.hidden_states
             else:
