@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Literal
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from torch import nn
 
 from rollinfer.kernels.attention import AttentionBackend, paged_attention
@@ -107,9 +110,35 @@ class DoryConfig:
         ):
             raise ValueError("sliding_window must be positive for sliding_attention")
 
+    @classmethod
+    def from_pretrained(
+        cls, model_dir: str | Path, **overrides: Any
+    ) -> DoryConfig:
+        """Load DoryConfig from a HuggingFace checkpoint directory or config.json."""
+        path = Path(model_dir)
+        cfg_path = path / "config.json" if path.is_dir() else path
+        with cfg_path.open("r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if raw.get("tie_word_embeddings", False):
+            raise NotImplementedError("Dory tie_word_embeddings=True is not supported")
+        if raw.get("mlp_bias", False) or raw.get("attention_bias", False):
+            raise NotImplementedError("Dory bias=True projections are not supported")
+        hidden_act = raw.get("hidden_act")
+        if hidden_act is not None and hidden_act != "silu":
+            raise NotImplementedError(f"Unsupported Dory hidden_act: {hidden_act}")
+
+        known_fields = {f.name for f in fields(cls)}
+        kwargs = {k: v for k, v in raw.items() if k in known_fields}
+        kwargs.update(overrides)
+        return cls(**kwargs)
+
 
 class DoryRotaryEmbedding(nn.Module):
-    """NeoX-style rotary position embedding supporting partial_rotary_factor."""
+    """NeoX-style rotary position embedding supporting partial_rotary_factor.
+
+    Stores only FP32 inv_freq [rotary_dim // 2] (O(D) memory instead of O(max_pos * D))
+    and preserves exact FP32 precision across model.to(dtype=torch.bfloat16) transfers.
+    """
 
     def __init__(
         self,
@@ -120,20 +149,29 @@ class DoryRotaryEmbedding(nn.Module):
     ) -> None:
         super().__init__()
         self.head_dim = head_dim
+        self.max_position = max_position
         self.rotary_dim = int(head_dim * partial_rotary_factor)
         if self.rotary_dim % 2 != 0:
             raise ValueError(f"rotary_dim must be even, got {self.rotary_dim}")
-        inv_freq = 1.0 / (
+        # Always construct exact FP32 inverse frequencies on CPU (safe under meta device).
+        self._inv_freq_fp32 = 1.0 / (
             rope_theta
             ** (
-                torch.arange(0, self.rotary_dim, 2, dtype=torch.float32)
+                torch.arange(
+                    0, self.rotary_dim, 2, dtype=torch.float32, device="cpu"
+                )
                 / self.rotary_dim
             )
         )
-        t = torch.arange(max_position, dtype=torch.float32)
-        freqs = torch.outer(t, inv_freq)  # [max_position, rotary_dim // 2]
-        self.register_buffer("cos_cache", freqs.cos(), persistent=False)
-        self.register_buffer("sin_cache", freqs.sin(), persistent=False)
+        self.register_buffer("inv_freq", self._inv_freq_fp32.clone(), persistent=False)
+
+    def _apply(self, fn, recurse: bool = True):
+        # Preserve exact FP32 inv_freq across dtype casts (e.g. .to(dtype=torch.bfloat16))
+        # and initialize values after meta -> target device materialization (.to_empty).
+        super()._apply(fn, recurse=recurse)
+        if self.inv_freq.device.type != "meta":
+            self.inv_freq = self._inv_freq_fp32.to(device=self.inv_freq.device)
+        return self
 
     def _apply_one(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
@@ -153,9 +191,15 @@ class DoryRotaryEmbedding(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        pos = positions.long()
-        cos = self.cos_cache.index_select(0, pos).unsqueeze(1)  # [T, 1, rot//2]
-        sin = self.sin_cache.index_select(0, pos).unsqueeze(1)
+        inv_freq = (
+            self.inv_freq
+            if self.inv_freq.device == positions.device
+            and self.inv_freq.dtype == torch.float32
+            else self._inv_freq_fp32.to(device=positions.device)
+        )
+        freqs = positions.to(dtype=torch.float32).unsqueeze(-1) * inv_freq
+        cos = freqs.cos().unsqueeze(1)  # [T, 1, rot//2]
+        sin = freqs.sin().unsqueeze(1)
         return self._apply_one(q, cos, sin), self._apply_one(k, cos, sin)
 
 
@@ -573,10 +617,55 @@ class DoryForCausalLM(LoopModel):
                 param.data.copy_(src)
             else:
                 param.data[row_slice].copy_(src)
+            del src
             if param.device.type == "cuda":
                 has_cuda = True
         if has_cuda:
             torch.cuda.synchronize()
+
+    @staticmethod
+    def iter_safetensors_dir(model_dir: str | Path) -> Iterator[tuple[str, torch.Tensor]]:
+        """Yield (name, tensor) pairs from a local .safetensors file or directory."""
+        path = Path(model_dir)
+        files = [path] if path.is_file() else sorted(path.glob("*.safetensors"))
+        if not files:
+            raise FileNotFoundError(f"No .safetensors files found in '{model_dir}'")
+        for sf_path in files:
+            with safe_open(str(sf_path), framework="pt", device="cpu") as f:
+                for key in f.keys():
+                    yield key, f.get_tensor(key)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_dir: str | Path,
+        device: str | torch.device = "cuda",
+        dtype: torch.dtype = torch.bfloat16,
+        ops_backend: OpsBackend = "triton",
+        attention_backend: AttentionBackend = "triton",
+        **config_overrides: Any,
+    ) -> DoryForCausalLM:
+        """Instantiate DoryForCausalLM directly on target device/dtype and load HF safetensors.
+
+        Uses meta-device construction + to_empty() to avoid allocating an intermediate FP32 copy
+        in host RAM (critical for 4B BF16 models on 12 GB single-GPU workstations).
+        """
+        config = DoryConfig.from_pretrained(model_dir, **config_overrides)
+        target_device = torch.device(device)
+        with torch.device("meta"):
+            model = cls(
+                config=config,
+                ops_backend=ops_backend,
+                attention_backend=attention_backend,
+            )
+        # Cast meta tensors to target dtype BEFORE to_empty() so GPU never allocates an FP32 copy.
+        model = model.to(dtype=dtype)
+        model = model.to_empty(device=target_device)
+        model.load_weights_inplace(
+            cls.iter_safetensors_dir(model_dir), require_complete=True
+        )
+        model.eval()
+        return model
 
     @torch.no_grad()
     def load_weights_inplace(

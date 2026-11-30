@@ -41,13 +41,15 @@ WeightLoaderFn = Callable[[str], Iterable[tuple[str, torch.Tensor]]]
 
 
 def default_weight_loader(source_uri: str) -> Iterable[tuple[str, torch.Tensor]]:
-    """Load weights from a local .safetensors or PyTorch .pt/.bin path."""
+    """Load weights from a local HF checkpoint directory, .safetensors, or .pt/.bin path."""
     path_str = (
         source_uri[len("file://") :] if source_uri.startswith("file://") else source_uri
     )
     path = Path(path_str)
     if not path.exists():
         raise ValueError(f"Weight source path does not exist: '{source_uri}'")
+    if path.is_dir():
+        return DoryForCausalLM.iter_safetensors_dir(path)
     if path.suffix == ".safetensors":
         return list(safetensors_load_file(str(path), device="cpu").items())
     loaded = torch.load(str(path), map_location="cpu", weights_only=True)
