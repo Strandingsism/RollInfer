@@ -187,21 +187,7 @@ class StatePool(KVStateAccessor):
                 sliding_window=pool_swa[pool_key],
             )
 
-        for spec, eff_pass, pool_key in layer_pass_entries:
-            total_pages = self._pools[pool_key].num_pages + self._num_scratch_pages
-            k_buf = torch.zeros(
-                (total_pages, page_size, spec.num_kv_heads, spec.head_dim),
-                dtype=dtype,
-                device=device,
-            )
-            v_buf = torch.zeros(
-                (total_pages, page_size, spec.num_kv_heads, spec.head_dim),
-                dtype=dtype,
-                device=device,
-            )
-            self._buffers[(spec.physical_layer, eff_pass)] = (k_buf, v_buf)
-
-        # Optional extension slots: zero GPU allocation when unused (e.g. dense Dory).
+        self._layer_pass_entries = list(layer_pass_entries)
         self._routing_table: torch.Tensor | None = None
         self.skip_host_attention_validation: bool = False
         self._batch_validated: bool = False
@@ -213,21 +199,6 @@ class StatePool(KVStateAccessor):
             tuple[tuple[int, ...], int, tuple[tuple[int, ...], ...]],
             tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         ] = {}
-        if state_plan.num_moe_layers > 0:
-            # Bind companion topk_ids table to the first core/prelude pool page count.
-            anchor_pages = next(iter(self._pools.values())).num_pages
-            self._routing_table = torch.empty(
-                (
-                    anchor_pages,
-                    page_size,
-                    state_plan.num_moe_layers,
-                    state_plan.max_loops,
-                    state_plan.moe_top_k,
-                ),
-                dtype=torch.int16,
-                device=device,
-            )
-
         has_sconv = any(
             s.state_kind in (StateKind.SHORT_CONV_ATTN, StateKind.SHORT_CONV_MLP)
             for s in state_plan.layer_specs
@@ -235,6 +206,76 @@ class StatePool(KVStateAccessor):
         self._boundary_states: dict[tuple[int, int, StateKind], torch.Tensor] | None = (
             {} if has_sconv else None
         )
+        self._is_kv_allocated: bool = False
+        self._allocate_buffers()
+
+    def _allocate_buffers(self) -> None:
+        self._buffers.clear()
+        for spec, eff_pass, pool_key in self._layer_pass_entries:
+            total_pages = self._pools[pool_key].num_pages + self._num_scratch_pages
+            k_buf = torch.zeros(
+                (total_pages, self._page_size, spec.num_kv_heads, spec.head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
+            v_buf = torch.zeros(
+                (total_pages, self._page_size, spec.num_kv_heads, spec.head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
+            self._buffers[(spec.physical_layer, eff_pass)] = (k_buf, v_buf)
+
+        if self._state_plan.num_moe_layers > 0:
+            anchor_pages = next(iter(self._pools.values())).num_pages
+            self._routing_table = torch.empty(
+                (
+                    anchor_pages,
+                    self._page_size,
+                    self._state_plan.num_moe_layers,
+                    self._state_plan.max_loops,
+                    self._state_plan.moe_top_k,
+                ),
+                dtype=torch.int16,
+                device=self._device,
+            )
+        self._is_kv_allocated = True
+
+    @property
+    def is_kv_allocated(self) -> bool:
+        return self._is_kv_allocated
+
+    def release_kv_memory(self) -> None:
+        """Release all GPU KV buffers and reset page metadata while keeping StatePool alive."""
+        if self._active_seqs:
+            raise RuntimeError(
+                f"Cannot release KV memory with {len(self._active_seqs)} active sequences"
+            )
+        self._buffers.clear()
+        self._batch_pos_cache.clear()
+        self._batch_layout_cache.clear()
+        self._batch_q_lens.clear()
+        self._routing_table = None
+        if self._boundary_states is not None:
+            self._boundary_states.clear()
+        for meta in self._pools.values():
+            meta.free_pages = deque(range(meta.num_pages))
+            meta.refcounts = [0] * meta.num_pages
+            meta.page_policy_versions = [-1] * meta.num_pages
+        self._is_kv_allocated = False
+        if self._device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def allocate_kv_memory(self) -> None:
+        """Reallocate GPU KV tensors in place with original pool geometry."""
+        if self._is_kv_allocated:
+            return
+        if self._active_seqs:
+            raise RuntimeError("Cannot reallocate KV memory while active sequences exist")
+        for meta in self._pools.values():
+            meta.free_pages = deque(range(meta.num_pages))
+            meta.refcounts = [0] * meta.num_pages
+            meta.page_policy_versions = [-1] * meta.num_pages
+        self._allocate_buffers()
 
     @property
     def page_size(self) -> int:
@@ -278,6 +319,8 @@ class StatePool(KVStateAccessor):
     def get_layer_buffers(
         self, physical_layer: int, pass_idx: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self._is_kv_allocated:
+            raise RuntimeError("KV cache memory is released (sleeping)")
         eff_pass = self._effective_pass(physical_layer, pass_idx)
         return self._buffers[(physical_layer, eff_pass)]
 
@@ -311,6 +354,8 @@ class StatePool(KVStateAccessor):
         policy_version: int,
         evict_fn: EvictCallback | None = None,
     ) -> int:
+        if not self._is_kv_allocated:
+            raise RuntimeError("Cannot allocate KV page while KV cache memory is released (sleeping)")
         meta = self._pools[pool_key]
         if not meta.free_pages and evict_fn is not None:
             evict_fn(pool_key, 1)

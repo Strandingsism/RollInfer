@@ -30,7 +30,9 @@ from rollinfer.protocol.control import (
     PauseMode,
     ReplicaState,
     ResumeCmd,
+    SleepCmd,
     UpdateWeightsCmd,
+    WakeCmd,
 )
 from rollinfer.protocol.tito import GenerateReq, GenerateResp
 from rollinfer.runner.cuda_graph import CUDAGraphConfig
@@ -151,12 +153,17 @@ class RolloutEngineCore:
         self._committed_policy_version: int = config.initial_policy_version
         self._weights_corrupted: bool = False
         self._last_step_id: int = 0
+        self._sleeping_tags: set[str] = set()
         # Idempotency cache for committed UpdateWeightsCmd keyed by cmd_id.
         self._committed_weight_acks: dict[str, tuple[int, ControlAck]] = {}
 
     @property
     def state(self) -> ReplicaState:
         return self._state
+
+    @property
+    def sleeping_tags(self) -> frozenset[str]:
+        return frozenset(self._sleeping_tags)
 
     @property
     def policy_version(self) -> int:
@@ -266,14 +273,25 @@ class RolloutEngineCore:
                 policy_version=self._committed_policy_version,
                 error_msg="Replica weights are corrupted; cannot update without restart",
             )
-        if self._state != ReplicaState.PAUSING:
+        if self._state not in (ReplicaState.PAUSING, ReplicaState.WAKING):
             return ControlAck(
                 cmd_id=cmd.cmd_id,
                 replica_id=self.config.replica_id,
                 ok=False,
                 state=self._state,
                 policy_version=self._committed_policy_version,
-                error_msg=f"update_weights requires state PAUSING, got {self._state}",
+                error_msg=(
+                    f"update_weights requires state PAUSING or WAKING, got {self._state}"
+                ),
+            )
+        if "weights" in self._sleeping_tags:
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg="Cannot update weights while 'weights' tag is sleeping",
             )
         if self.scheduler.num_running_branches > 0:
             return ControlAck(
@@ -297,6 +315,7 @@ class RolloutEngineCore:
                 ),
             )
 
+        prev_state = self._state
         self._state = ReplicaState.UPDATING_WEIGHTS
         try:
             weight_iter = (
@@ -307,8 +326,8 @@ class RolloutEngineCore:
             self.runner.update_weights_inplace(weight_iter)
         except ValueError as exc:
             # Phase 1 validation failed before mutating any GPU parameter: replica stays
-            # clean at _committed_policy_version in PAUSING state.
-            self._state = ReplicaState.PAUSING
+            # clean at _committed_policy_version in its prior state (PAUSING or WAKING).
+            self._state = prev_state
             return ControlAck(
                 cmd_id=cmd.cmd_id,
                 replica_id=self.config.replica_id,
@@ -331,10 +350,13 @@ class RolloutEngineCore:
             )
 
         self._committed_policy_version = cmd.target_policy_version
-        self.prefix_tree.bump_policy_version(
-            cmd.target_policy_version, evict_stale_immediately=True
-        )
-        self._state = ReplicaState.PAUSING
+        if "kv_cache" not in self._sleeping_tags:
+            self.prefix_tree.bump_policy_version(
+                cmd.target_policy_version, evict_stale_immediately=True
+            )
+        else:
+            self.prefix_tree.current_policy_version = cmd.target_policy_version
+        self._state = prev_state
         ack = ControlAck(
             cmd_id=cmd.cmd_id,
             replica_id=self.config.replica_id,
@@ -345,9 +367,146 @@ class RolloutEngineCore:
         self._committed_weight_acks[cmd.cmd_id] = (cmd.target_policy_version, ack)
         return ack
 
+    def sleep(self, cmd: SleepCmd) -> ControlAck:
+        """Offload KV cache and/or weights off GPU while PAUSING/SLEEPING/WAKING with 0 branches."""
+        valid_tags = {"kv_cache", "weights"}
+        if self._weights_corrupted or self._state == ReplicaState.UNHEALTHY:
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg="Cannot sleep unhealthy/corrupted replica",
+            )
+        tags = set(cmd.tags)
+        if not tags or not tags.issubset(valid_tags):
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg=f"Invalid sleep tags {cmd.tags}; expected non-empty subset of {sorted(valid_tags)}",
+            )
+        if self._state not in (
+            ReplicaState.PAUSING,
+            ReplicaState.SLEEPING,
+            ReplicaState.WAKING,
+        ):
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg=f"sleep requires state PAUSING/SLEEPING/WAKING, got {self._state}",
+            )
+        if self.scheduler.num_running_branches > 0 or self.state_pool._active_seqs:
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg="Cannot sleep while active GPU branches remain",
+            )
+
+        if "kv_cache" in tags and "kv_cache" not in self._sleeping_tags:
+            self.prefix_tree.clear_all_unlocked()
+            self.runner.release_cuda_graphs()
+            self.state_pool.release_kv_memory()
+            self._sleeping_tags.add("kv_cache")
+
+        if "weights" in tags and "weights" not in self._sleeping_tags:
+            self.runner.release_cuda_graphs()
+            self.runner.model.to("cpu")
+            self._sleeping_tags.add("weights")
+
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        self._state = ReplicaState.SLEEPING
+        return ControlAck(
+            cmd_id=cmd.cmd_id,
+            replica_id=self.config.replica_id,
+            ok=True,
+            state=self._state,
+            policy_version=self._committed_policy_version,
+        )
+
+    def wake(self, cmd: WakeCmd) -> ControlAck:
+        """Restore weights and/or KV cache to GPU; transitions to PAUSING only when fully awake."""
+        valid_tags = {"kv_cache", "weights"}
+        if self._weights_corrupted or self._state == ReplicaState.UNHEALTHY:
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg="Cannot wake unhealthy/corrupted replica",
+            )
+        tags = set(cmd.tags)
+        if not tags or not tags.issubset(valid_tags):
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg=f"Invalid wake tags {cmd.tags}; expected non-empty subset of {sorted(valid_tags)}",
+            )
+        if self._state not in (
+            ReplicaState.SLEEPING,
+            ReplicaState.WAKING,
+            ReplicaState.PAUSING,
+        ):
+            return ControlAck(
+                cmd_id=cmd.cmd_id,
+                replica_id=self.config.replica_id,
+                ok=False,
+                state=self._state,
+                policy_version=self._committed_policy_version,
+                error_msg=f"wake requires state SLEEPING/WAKING/PAUSING, got {self._state}",
+            )
+
+        if "weights" in tags and "weights" in self._sleeping_tags:
+            self.runner.model.to(device=self.device, dtype=self.dtype)
+            self.runner.model.eval()
+            self._sleeping_tags.discard("weights")
+
+        if "kv_cache" in tags and "kv_cache" in self._sleeping_tags:
+            self.state_pool.allocate_kv_memory()
+            self.prefix_tree.clear_all_unlocked()
+            self.prefix_tree.current_policy_version = self._committed_policy_version
+            self._sleeping_tags.discard("kv_cache")
+
+        if not self._sleeping_tags:
+            if (
+                self.runner.has_cuda_graph_enabled
+                and self.runner.cuda_graph_capture_count == 0
+            ):
+                self.runner.capture_cuda_graphs(self.state_pool)
+            self._state = ReplicaState.PAUSING
+        else:
+            self._state = ReplicaState.WAKING
+
+        return ControlAck(
+            cmd_id=cmd.cmd_id,
+            replica_id=self.config.replica_id,
+            ok=True,
+            state=self._state,
+            policy_version=self._committed_policy_version,
+        )
+
     def resume(self, cmd: ResumeCmd) -> ControlAck:
-        """Resume serving ONLY if healthy, PAUSING, and version matches committed version."""
-        if self._weights_corrupted or self._state != ReplicaState.PAUSING:
+        """Resume serving ONLY if healthy, PAUSING, fully awake, and version matches committed."""
+        if (
+            self._weights_corrupted
+            or self._state != ReplicaState.PAUSING
+            or self._sleeping_tags
+        ):
             return ControlAck(
                 cmd_id=cmd.cmd_id,
                 replica_id=self.config.replica_id,
@@ -357,7 +516,11 @@ class RolloutEngineCore:
                 error_msg=(
                     "Cannot resume corrupted/unhealthy replica"
                     if self._weights_corrupted
-                    else f"resume requires state PAUSING, got {self._state}"
+                    else (
+                        f"Cannot resume with sleeping tags {sorted(self._sleeping_tags)}"
+                        if self._sleeping_tags
+                        else f"resume requires state PAUSING, got {self._state}"
+                    )
                 ),
             )
         if cmd.new_policy_version != self._committed_policy_version:
@@ -396,6 +559,10 @@ class RolloutEngineCore:
     def handle_control_cmd(self, cmd: ControlCmd) -> tuple[ControlAck, list[GenerateResp]]:
         if isinstance(cmd, PauseCmd):
             return self.pause(cmd)
+        if isinstance(cmd, SleepCmd):
+            return self.sleep(cmd), []
+        if isinstance(cmd, WakeCmd):
+            return self.wake(cmd), []
         if isinstance(cmd, UpdateWeightsCmd):
             return self.update_weights(cmd), []
         if isinstance(cmd, ResumeCmd):

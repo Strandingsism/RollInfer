@@ -53,6 +53,10 @@ class LoopModelRunner:
         )
 
     @property
+    def has_cuda_graph_enabled(self) -> bool:
+        return self._cuda_graph is not None
+
+    @property
     def cuda_graph_capture_count(self) -> int:
         return self._cuda_graph.capture_count if self._cuda_graph is not None else 0
 
@@ -60,6 +64,11 @@ class LoopModelRunner:
         """Capture segmented Decode CUDA Graphs against a pre-allocated StatePool."""
         if self._cuda_graph is not None:
             self._cuda_graph.capture(state_pool)
+
+    def release_cuda_graphs(self) -> None:
+        """Release all captured CUDA Graphs and static pools prior to sleep/offload."""
+        if self._cuda_graph is not None:
+            self._cuda_graph.release()
 
     @torch.inference_mode()
     def forward(

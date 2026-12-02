@@ -5,7 +5,12 @@ from __future__ import annotations
 import msgspec
 from fastapi import FastAPI, Request, Response
 
-from rollinfer.gateway.controller import GatewayConfig, ReplicaController, WeightSyncReport
+from rollinfer.gateway.controller import (
+    GatewayConfig,
+    ReplicaController,
+    SleepWakeReport,
+    WeightSyncReport,
+)
 from rollinfer.gateway.queue import QueueFullError
 from rollinfer.gateway.router import ReplicaEndpoint
 from rollinfer.protocol.control import PauseMode
@@ -17,6 +22,18 @@ class SyncWeightsHttpReq(msgspec.Struct, kw_only=True):
     source_uri: str
     pause_mode: PauseMode = PauseMode.PREEMPT_RETURN
     preempt_waiting: bool = True
+    resume: bool = True
+
+
+class SleepHttpReq(msgspec.Struct, kw_only=True):
+    tags: list[str]
+    pause_mode: PauseMode = PauseMode.PREEMPT_RETURN
+    preempt_waiting: bool = True
+
+
+class WakeHttpReq(msgspec.Struct, kw_only=True):
+    tags: list[str]
+    resume: bool = True
 
 
 class RolloutGateway:
@@ -32,6 +49,10 @@ class RolloutGateway:
     @property
     def policy_version(self) -> int:
         return self.controller.policy_version
+
+    @property
+    def staged_policy_version(self) -> int | None:
+        return self.controller.staged_policy_version
 
     @property
     def dispatch_locked(self) -> bool:
@@ -54,13 +75,34 @@ class RolloutGateway:
         source_uri: str,
         pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
         preempt_waiting: bool = True,
+        resume: bool = True,
     ) -> WeightSyncReport:
         return await self.controller.sync_weights(
             target_version=target_version,
             source_uri=source_uri,
             pause_mode=pause_mode,
             preempt_waiting=preempt_waiting,
+            resume=resume,
         )
+
+    async def sleep(
+        self,
+        tags: list[str],
+        pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
+        preempt_waiting: bool = True,
+    ) -> SleepWakeReport:
+        return await self.controller.sleep(
+            tags=tags,
+            pause_mode=pause_mode,
+            preempt_waiting=preempt_waiting,
+        )
+
+    async def wake(
+        self,
+        tags: list[str],
+        resume: bool = True,
+    ) -> SleepWakeReport:
+        return await self.controller.wake(tags=tags, resume=resume)
 
     async def run_health_check_once(self, now: float | None = None) -> None:
         await self.controller.run_health_check_once(now=now)
@@ -70,7 +112,7 @@ class RolloutGateway:
 
 
 def create_fastapi_app(gateway: RolloutGateway) -> FastAPI:
-    """Create FastAPI async HTTP server exposing TITO generate, weight sync, and health."""
+    """Create FastAPI async HTTP server exposing TITO generate, control plane, and health."""
     app = FastAPI(title="RollInfer RolloutGateway", version="0.1.0")
 
     @app.post("/v1/generate")
@@ -119,6 +161,7 @@ def create_fastapi_app(gateway: RolloutGateway) -> FastAPI:
             source_uri=payload.source_uri,
             pause_mode=payload.pause_mode,
             preempt_waiting=payload.preempt_waiting,
+            resume=payload.resume,
         )
         if report.ok:
             status = 200
@@ -128,6 +171,58 @@ def create_fastapi_app(gateway: RolloutGateway) -> FastAPI:
             and "strictly greater" in report.error_msg
         ):
             status = 409
+        else:
+            status = 503
+        return Response(
+            content=msgspec.json.encode(report),
+            status_code=status,
+            media_type="application/json",
+        )
+
+    @app.post("/v1/control/sleep")
+    async def handle_sleep(request: Request) -> Response:
+        body = await request.body()
+        try:
+            payload = msgspec.json.decode(body, type=SleepHttpReq)
+        except msgspec.ValidationError as exc:
+            return Response(
+                content=msgspec.json.encode({"error": str(exc)}),
+                status_code=400,
+                media_type="application/json",
+            )
+        report = await gateway.sleep(
+            tags=payload.tags,
+            pause_mode=payload.pause_mode,
+            preempt_waiting=payload.preempt_waiting,
+        )
+        if report.ok:
+            status = 200
+        elif report.error_msg is not None and "Invalid sleep tags" in report.error_msg:
+            status = 400
+        else:
+            status = 503
+        return Response(
+            content=msgspec.json.encode(report),
+            status_code=status,
+            media_type="application/json",
+        )
+
+    @app.post("/v1/control/wake")
+    async def handle_wake(request: Request) -> Response:
+        body = await request.body()
+        try:
+            payload = msgspec.json.decode(body, type=WakeHttpReq)
+        except msgspec.ValidationError as exc:
+            return Response(
+                content=msgspec.json.encode({"error": str(exc)}),
+                status_code=400,
+                media_type="application/json",
+            )
+        report = await gateway.wake(tags=payload.tags, resume=payload.resume)
+        if report.ok:
+            status = 200
+        elif report.error_msg is not None and "Invalid wake tags" in report.error_msg:
+            status = 400
         else:
             status = 503
         return Response(

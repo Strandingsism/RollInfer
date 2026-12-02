@@ -274,6 +274,28 @@ class SegmentedDecodeCUDAGraph:
         """Total number of captured CUDA Graph segments (remains constant after capture)."""
         return self._capture_count
 
+    def release(self) -> None:
+        """Release all captured graphs, static bucket buffers, and graph pool references."""
+        self._single_graphs.clear()
+        self._single_out_logits.clear()
+        self._prelude_graphs.clear()
+        self._prelude_out_state.clear()
+        self._prelude_out_input_h.clear()
+        self._core_graphs.clear()
+        self._core_out_state.clear()
+        self._coda_graphs.clear()
+        self._coda_out_logits.clear()
+        self._buckets.clear()
+        self._prelude_pools = ()
+        self._coda_pools = ()
+        self._core_pools_by_pass.clear()
+        self._bound_state_pool = None
+        self._graph_pool = None
+        self._captured = False
+        self._capture_count = 0
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     def _effective_core_pass(self, pass_idx: int) -> int:
         return pass_idx if self._core_kv_per_loop else 0
 

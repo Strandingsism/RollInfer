@@ -38,6 +38,7 @@ class ReplicaRecord:
     control_addr: str
     state: ReplicaState = ReplicaState.STARTING
     policy_version: int = 0
+    staged_policy_version: int | None = None
     last_step_id: int = 0
     running_reqs: int = 0
     waiting_reqs: int = 0

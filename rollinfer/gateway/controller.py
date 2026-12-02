@@ -21,7 +21,9 @@ from rollinfer.protocol.control import (
     PauseMode,
     ReplicaState,
     ResumeCmd,
+    SleepCmd,
     UpdateWeightsCmd,
+    WakeCmd,
 )
 from rollinfer.protocol.tito import BranchOutput, FinishReason, GenerateReq, GenerateResp
 
@@ -60,6 +62,32 @@ class WeightSyncReport:
     drained_preempted_ids: list[str]
     undrained_preempted_ids: list[str]
     error_msg: str | None = None
+    staged_policy_version: int | None = None
+
+
+@dataclass
+class SleepWakeReport:
+    """Outcome of a pool-wide SLEEP or WAKE control command."""
+
+    ok: bool
+    tags: list[str]
+    global_version: int
+    staged_policy_version: int | None
+    dispatch_locked: bool
+    failed_replicas: dict[str, str]
+    error_msg: str | None = None
+
+
+_VALID_SLEEP_TAGS = frozenset({"kv_cache", "weights"})
+_SKIP_HEALTH_STATES = frozenset(
+    {
+        ReplicaState.UNHEALTHY,
+        ReplicaState.PAUSING,
+        ReplicaState.UPDATING_WEIGHTS,
+        ReplicaState.SLEEPING,
+        ReplicaState.WAKING,
+    }
+)
 
 
 @dataclass
@@ -102,6 +130,7 @@ class ReplicaController:
         self._running = False
 
         self._dispatch_locked = False
+        self._staged_policy_version: int | None = None
         self._sync_lock = asyncio.Lock()
         self._health_lock = asyncio.Lock()
         self._in_control_rpc: set[str] = set()
@@ -126,6 +155,10 @@ class ReplicaController:
     @property
     def policy_version(self) -> int:
         return self.router.global_policy_version
+
+    @property
+    def staged_policy_version(self) -> int | None:
+        return self._staged_policy_version
 
     async def start(self) -> None:
         if self._running:
@@ -444,13 +477,13 @@ class ReplicaController:
             self._fail_inflight_dispatch(dispatch_id, error_msg)
 
     async def run_health_check_once(self, now: float | None = None) -> None:
-        """Probe all non-UNHEALTHY replicas not currently under sync_weights control RPC."""
+        """Probe active/starting replicas, skipping pausing/updating/sleeping/waking replicas."""
         async with self._health_lock:
             probe_now = time.monotonic() if now is None else now
             targets = [
                 rid
                 for rid, rec in self.router.replicas.items()
-                if rec.state != ReplicaState.UNHEALTHY
+                if rec.state not in _SKIP_HEALTH_STATES
                 and rid not in self._in_control_rpc
             ]
 
@@ -532,7 +565,412 @@ class ReplicaController:
             except asyncio.CancelledError:
                 break
 
-    # --- Pool-wide synchronized weight update ---
+    # --- Pool-wide synchronized weight update & SLEEP / WAKE ---
+
+    async def _pause_and_drain(
+        self,
+        pause_rids: list[str],
+        pause_mode: PauseMode,
+        preempt_waiting: bool,
+        failed_replicas: dict[str, str],
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Broadcast PAUSE to pause_rids and drain all ACK-reported PREEMPTED frames."""
+        if not pause_rids:
+            return [], [], []
+        pause_rids_set = set(pause_rids)
+        paused_dispatch_meta: dict[str, tuple[str, str]] = {
+            did: (entry.replica_id, entry.client_req_id)
+            for did, entry in self._inflight_by_dispatch.items()
+            if entry.replica_id in pause_rids_set
+        }
+        paused_rids: list[str] = []
+        expected_preempted: list[tuple[str, str]] = []
+        seen_preempted: set[str] = set()
+
+        async def _do_pause(rid: str) -> tuple[str, ControlAck | Exception]:
+            cmd = PauseCmd(
+                cmd_id=f"pause-{rid}-{uuid.uuid4().hex[:8]}",
+                mode=pause_mode,
+                preempt_waiting=preempt_waiting,
+            )
+            try:
+                ack = await self._send_control_rpc(
+                    rid, cmd, timeout_sec=self.config.control_rpc_timeout_sec
+                )
+                return rid, ack
+            except Exception as exc:
+                return rid, exc
+
+        pause_results = await asyncio.gather(*(_do_pause(rid) for rid in pause_rids))
+        for rid, res in pause_results:
+            if isinstance(res, Exception):
+                failed_replicas[rid] = f"PAUSE failed: {res}"
+                self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+            elif not res.ok or res.state != ReplicaState.PAUSING:
+                failed_replicas[rid] = (
+                    f"PAUSE rejected: ok={res.ok}, state={res.state}, err={res.error_msg}"
+                )
+                self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+            else:
+                self.router.replicas[rid].state = ReplicaState.PAUSING
+                paused_rids.append(rid)
+                for pre_did in res.preempted_req_ids:
+                    meta = paused_dispatch_meta.get(pre_did)
+                    if meta is not None and meta[0] != rid:
+                        continue
+                    if pre_did not in seen_preempted:
+                        seen_preempted.add(pre_did)
+                        expected_preempted.append((rid, pre_did))
+
+        def _client_id_for(dispatch_id: str) -> str:
+            meta = paused_dispatch_meta.get(dispatch_id)
+            if meta is not None:
+                return meta[1]
+            entry = self._inflight_by_dispatch.get(dispatch_id)
+            if entry is not None:
+                return entry.client_req_id
+            return dispatch_id
+
+        drained_ids: list[str] = []
+        undrained_ids: list[str] = []
+        wait_events: dict[str, tuple[str, asyncio.Event]] = {}
+        for rid, dispatch_id in expected_preempted:
+            if dispatch_id not in self._inflight_by_dispatch:
+                drained_ids.append(_client_id_for(dispatch_id))
+            else:
+                ev = asyncio.Event()
+                self._drain_events[dispatch_id] = ev
+                wait_events[dispatch_id] = (rid, ev)
+
+        if wait_events:
+            deadline = time.monotonic() + self.config.pause_drain_timeout_sec
+            for dispatch_id, (rid, ev) in wait_events.items():
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=rem)
+                    drained_ids.append(_client_id_for(dispatch_id))
+                except TimeoutError:
+                    self._drain_events.pop(dispatch_id, None)
+                    settled = self._fail_inflight_dispatch(
+                        dispatch_id,
+                        f"Preempted partial rollout on replica '{rid}' timed out "
+                        f"during PAUSE drain; retryable",
+                    )
+                    if settled:
+                        undrained_ids.append(_client_id_for(dispatch_id))
+                    else:
+                        drained_ids.append(_client_id_for(dispatch_id))
+
+        return paused_rids, drained_ids, undrained_ids
+
+    async def sleep(
+        self,
+        tags: list[str],
+        pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
+        preempt_waiting: bool = True,
+    ) -> SleepWakeReport:
+        """Pause active replicas if needed, offload requested tags, and keep dispatch locked."""
+        tag_set = set(tags)
+        if not tag_set or not tag_set.issubset(_VALID_SLEEP_TAGS):
+            return SleepWakeReport(
+                ok=False,
+                tags=list(tags),
+                global_version=self.router.global_policy_version,
+                staged_policy_version=self._staged_policy_version,
+                dispatch_locked=self._dispatch_locked,
+                failed_replicas={},
+                error_msg=(
+                    f"Invalid sleep tags {tags}; expected non-empty subset of "
+                    f"{sorted(_VALID_SLEEP_TAGS)}"
+                ),
+            )
+
+        async with self._sync_lock:
+            target_rids = [
+                rid
+                for rid, rec in self.router.replicas.items()
+                if rec.state != ReplicaState.UNHEALTHY
+            ]
+            if not target_rids:
+                return SleepWakeReport(
+                    ok=False,
+                    tags=list(tags),
+                    global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    failed_replicas={},
+                    error_msg="No healthy replicas available for sleep",
+                )
+
+            self._dispatch_locked = True
+            self._in_control_rpc.update(target_rids)
+            failed_replicas: dict[str, str] = {}
+            slept_rids: list[str] = []
+
+            try:
+                need_pause = [
+                    rid
+                    for rid in target_rids
+                    if self.router.replicas[rid].state
+                    in (ReplicaState.READY, ReplicaState.STARTING)
+                ]
+                already_idle = [
+                    rid for rid in target_rids if rid not in set(need_pause)
+                ]
+                paused_rids, _, _ = await self._pause_and_drain(
+                    need_pause, pause_mode, preempt_waiting, failed_replicas
+                )
+                sleep_candidates = already_idle + paused_rids
+
+                async def _do_sleep(rid: str) -> tuple[str, ControlAck | Exception]:
+                    cmd = SleepCmd(
+                        cmd_id=f"sleep-{rid}-{uuid.uuid4().hex[:8]}",
+                        tags=list(tags),
+                    )
+                    try:
+                        ack = await self._send_control_rpc(
+                            rid, cmd, timeout_sec=self.config.control_rpc_timeout_sec
+                        )
+                        return rid, ack
+                    except Exception as exc:
+                        return rid, exc
+
+                sleep_results = await asyncio.gather(
+                    *(_do_sleep(rid) for rid in sleep_candidates)
+                )
+                for rid, res in sleep_results:
+                    if isinstance(res, Exception):
+                        failed_replicas[rid] = f"SLEEP failed: {res}"
+                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                    elif not res.ok or res.state != ReplicaState.SLEEPING:
+                        failed_replicas[rid] = (
+                            f"SLEEP rejected: ok={res.ok}, state={res.state}, err={res.error_msg}"
+                        )
+                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                    else:
+                        rec = self.router.replicas[rid]
+                        rec.state = ReplicaState.SLEEPING
+                        rec.kv_usage_ratio = 0.0
+                        rec.busy_since_ts = None
+                        slept_rids.append(rid)
+
+                for rid, reason in failed_replicas.items():
+                    self._mark_unhealthy(rid, reason, fail_inflight=True)
+
+                return SleepWakeReport(
+                    ok=bool(slept_rids),
+                    tags=list(tags),
+                    global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    failed_replicas=failed_replicas,
+                    error_msg=None if slept_rids else "All replicas failed to enter SLEEPING",
+                )
+            finally:
+                self._in_control_rpc.clear()
+
+    async def wake(
+        self,
+        tags: list[str],
+        resume: bool = True,
+    ) -> SleepWakeReport:
+        """Wake requested tags on healthy replicas; if resume=True, publish staged version."""
+        tag_set = set(tags)
+        if not tag_set or not tag_set.issubset(_VALID_SLEEP_TAGS):
+            return SleepWakeReport(
+                ok=False,
+                tags=list(tags),
+                global_version=self.router.global_policy_version,
+                staged_policy_version=self._staged_policy_version,
+                dispatch_locked=self._dispatch_locked,
+                failed_replicas={},
+                error_msg=(
+                    f"Invalid wake tags {tags}; expected non-empty subset of "
+                    f"{sorted(_VALID_SLEEP_TAGS)}"
+                ),
+            )
+
+        async with self._sync_lock:
+            wake_rids = [
+                rid
+                for rid, rec in self.router.replicas.items()
+                if rec.state
+                in (ReplicaState.SLEEPING, ReplicaState.WAKING, ReplicaState.PAUSING)
+            ]
+            already_ready_rids = [
+                rid
+                for rid, rec in self.router.replicas.items()
+                if rec.state == ReplicaState.READY
+            ]
+            if not wake_rids:
+                if (
+                    already_ready_rids
+                    and resume
+                    and self._staged_policy_version is None
+                    and not self._dispatch_locked
+                ):
+                    return SleepWakeReport(
+                        ok=True,
+                        tags=list(tags),
+                        global_version=self.router.global_policy_version,
+                        staged_policy_version=None,
+                        dispatch_locked=False,
+                        failed_replicas={},
+                    )
+                err = (
+                    f"Replicas {already_ready_rids} are already READY (not sleeping)"
+                    if already_ready_rids
+                    else "No sleeping/waking replicas available for wake"
+                )
+                return SleepWakeReport(
+                    ok=False,
+                    tags=list(tags),
+                    global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    failed_replicas={},
+                    error_msg=err,
+                )
+
+            self._in_control_rpc.update(wake_rids)
+            failed_replicas: dict[str, str] = {}
+            woke_rids: list[str] = []
+
+            try:
+                async def _do_wake(rid: str) -> tuple[str, ControlAck | Exception]:
+                    cmd = WakeCmd(
+                        cmd_id=f"wake-{rid}-{uuid.uuid4().hex[:8]}",
+                        tags=list(tags),
+                    )
+                    try:
+                        ack = await self._send_control_rpc(
+                            rid, cmd, timeout_sec=self.config.control_rpc_timeout_sec
+                        )
+                        return rid, ack
+                    except Exception as exc:
+                        return rid, exc
+
+                wake_results = await asyncio.gather(
+                    *(_do_wake(rid) for rid in wake_rids)
+                )
+                for rid, res in wake_results:
+                    if isinstance(res, Exception):
+                        failed_replicas[rid] = f"WAKE failed: {res}"
+                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                    elif not res.ok or res.state not in (
+                        ReplicaState.PAUSING,
+                        ReplicaState.WAKING,
+                    ):
+                        failed_replicas[rid] = (
+                            f"WAKE rejected: ok={res.ok}, state={res.state}, err={res.error_msg}"
+                        )
+                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                    else:
+                        rec = self.router.replicas[rid]
+                        rec.state = res.state
+                        rec.policy_version = res.policy_version
+                        woke_rids.append(rid)
+
+                if not resume:
+                    for rid, reason in failed_replicas.items():
+                        self._mark_unhealthy(rid, reason, fail_inflight=True)
+                    return SleepWakeReport(
+                        ok=bool(woke_rids),
+                        tags=list(tags),
+                        global_version=self.router.global_policy_version,
+                        staged_policy_version=self._staged_policy_version,
+                        dispatch_locked=self._dispatch_locked,
+                        failed_replicas=failed_replicas,
+                        error_msg=None if woke_rids else "All replicas failed WAKE",
+                    )
+
+                resume_version = (
+                    self._staged_policy_version
+                    if self._staged_policy_version is not None
+                    else self.router.global_policy_version
+                )
+                resume_candidates: list[str] = []
+                not_fully_awake: list[str] = []
+                for rid in woke_rids:
+                    rec = self.router.replicas[rid]
+                    if rec.state == ReplicaState.PAUSING and rec.policy_version == resume_version:
+                        resume_candidates.append(rid)
+                    else:
+                        not_fully_awake.append(rid)
+
+                resumed_rids: list[str] = []
+
+                async def _do_resume(rid: str) -> tuple[str, ControlAck | Exception]:
+                    cmd = ResumeCmd(
+                        cmd_id=f"res-{rid}-v{resume_version}-{uuid.uuid4().hex[:8]}",
+                        new_policy_version=resume_version,
+                    )
+                    try:
+                        ack = await self._send_control_rpc(
+                            rid, cmd, timeout_sec=self.config.control_rpc_timeout_sec
+                        )
+                        return rid, ack
+                    except Exception as exc:
+                        return rid, exc
+
+                if resume_candidates:
+                    resume_results = await asyncio.gather(
+                        *(_do_resume(rid) for rid in resume_candidates)
+                    )
+                    for rid, res in resume_results:
+                        if isinstance(res, Exception):
+                            failed_replicas[rid] = f"RESUME failed: {res}"
+                            self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                        elif (
+                            not res.ok
+                            or res.state != ReplicaState.READY
+                            or res.policy_version != resume_version
+                        ):
+                            failed_replicas[rid] = (
+                                f"RESUME rejected: ok={res.ok}, state={res.state}, "
+                                f"ver={res.policy_version}, err={res.error_msg}"
+                            )
+                            self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                        else:
+                            rec = self.router.replicas[rid]
+                            rec.state = ReplicaState.READY
+                            rec.policy_version = resume_version
+                            rec.staged_policy_version = None
+                            rec.busy_since_ts = None
+                            resumed_rids.append(rid)
+
+                for rid, reason in failed_replicas.items():
+                    self._mark_unhealthy(rid, reason, fail_inflight=True)
+
+                if resumed_rids:
+                    if resume_version > self.router.global_policy_version:
+                        self.router.on_policy_version_bumped(resume_version)
+                    self._staged_policy_version = None
+                    self._dispatch_locked = False
+                    ok = True
+                    err_msg = None
+                else:
+                    self._dispatch_locked = True
+                    ok = False
+                    err_msg = (
+                        f"Replicas {not_fully_awake} are still partially awake (WAKING) or "
+                        f"version-mismatched for resume v{resume_version}"
+                        if not_fully_awake
+                        else f"0 replicas confirmed READY at version {resume_version}"
+                    )
+
+                return SleepWakeReport(
+                    ok=ok,
+                    tags=list(tags),
+                    global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    failed_replicas=failed_replicas,
+                    error_msg=err_msg,
+                )
+            finally:
+                self._in_control_rpc.clear()
+                self._try_dispatch_queued()
 
     async def sync_weights(
         self,
@@ -540,16 +978,14 @@ class ReplicaController:
         source_uri: str,
         pause_mode: PauseMode = PauseMode.PREEMPT_RETURN,
         preempt_waiting: bool = True,
+        resume: bool = True,
     ) -> WeightSyncReport:
-        """Synchronized pool-wide PAUSE -> drain PREEMPTED -> UPDATE_WEIGHTS -> confirmed RESUME.
+        """Synchronized pool-wide PAUSE (if needed) -> UPDATE_WEIGHTS -> optional RESUME.
 
-        - Validates target_version strictly > current version before locking or pausing any replica.
-        - Only replicas confirming RESUME(ok=True, state=READY, policy_version=target_version)
-          return to routing.
-        - Waits in a bounded drain window for all preempted_req_ids reported in PAUSE ACKs
-          so ACK-before-Data delivery never drops partial rollouts; any still-missing responses
-          at drain timeout are settled with retryable ERROR and release branch quota exactly once.
-        - If 0 replicas confirm READY, keeps dispatch_locked=True without advancing global version.
+        - Supports two-stage colocate wake: when resume=False, loads target_version into WAKING
+          or PAUSING replicas, records _staged_policy_version=target_version, keeps
+          global_policy_version unchanged, and leaves dispatch_locked=True until wake(resume=True).
+        - Validates target_version strictly > max(global_version, staged_version, replica versions).
         """
         async with self._sync_lock:
             target_rids = [
@@ -558,15 +994,21 @@ class ReplicaController:
                 if rec.state != ReplicaState.UNHEALTHY
             ]
             # Validate strictly increasing target_version BEFORE pausing any healthy replica.
-            min_required = max(
-                [self.router.global_policy_version]
-                + [self.router.replicas[rid].policy_version for rid in target_rids]
-            )
+            ver_candidates = [self.router.global_policy_version]
+            if self._staged_policy_version is not None:
+                ver_candidates.append(self._staged_policy_version)
+            for rid in target_rids:
+                rec = self.router.replicas[rid]
+                ver_candidates.append(rec.policy_version)
+                if rec.staged_policy_version is not None:
+                    ver_candidates.append(rec.staged_policy_version)
+            min_required = max(ver_candidates)
             if target_version <= min_required:
                 return WeightSyncReport(
                     ok=False,
                     target_version=target_version,
                     global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
                     dispatch_locked=self._dispatch_locked,
                     resumed_replicas=[],
                     failed_replicas={},
@@ -582,6 +1024,7 @@ class ReplicaController:
                     ok=False,
                     target_version=target_version,
                     global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
                     dispatch_locked=self._dispatch_locked,
                     resumed_replicas=[],
                     failed_replicas={},
@@ -590,103 +1033,53 @@ class ReplicaController:
                     error_msg="No healthy replicas available for weight sync",
                 )
 
+            sleeping_rids = [
+                rid
+                for rid in target_rids
+                if self.router.replicas[rid].state == ReplicaState.SLEEPING
+            ]
+            if sleeping_rids:
+                return WeightSyncReport(
+                    ok=False,
+                    target_version=target_version,
+                    global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
+                    dispatch_locked=self._dispatch_locked,
+                    resumed_replicas=[],
+                    failed_replicas={},
+                    drained_preempted_ids=[],
+                    undrained_preempted_ids=[],
+                    error_msg=(
+                        f"Cannot update weights while replicas {sleeping_rids} are SLEEPING; "
+                        "call wake(['weights'], resume=False) first"
+                    ),
+                )
+
             self._dispatch_locked = True
             self._in_control_rpc.update(target_rids)
-            target_rids_set = set(target_rids)
-            # Snapshot wire dispatch_id -> (replica_id, client_req_id) before PAUSE so even
-            # preempted responses that arrive ahead of PAUSE ACK map cleanly back to client req_id.
-            paused_dispatch_meta: dict[str, tuple[str, str]] = {
-                did: (entry.replica_id, entry.client_req_id)
-                for did, entry in self._inflight_by_dispatch.items()
-                if entry.replica_id in target_rids_set
-            }
             failed_replicas: dict[str, str] = {}
-            paused_rids: list[str] = []
-            expected_preempted: list[tuple[str, str]] = []
-            seen_preempted: set[str] = set()
 
             try:
-                # 1. Broadcast PAUSE to all healthy replicas.
-                async def _do_pause(rid: str) -> tuple[str, ControlAck | Exception]:
-                    cmd = PauseCmd(
-                        cmd_id=f"pause-{rid}-{uuid.uuid4().hex[:8]}",
-                        mode=pause_mode,
-                        preempt_waiting=preempt_waiting,
-                    )
-                    try:
-                        ack = await self._send_control_rpc(
-                            rid, cmd, timeout_sec=self.config.control_rpc_timeout_sec
-                        )
-                        return rid, ack
-                    except Exception as exc:
-                        return rid, exc
-
-                pause_results = await asyncio.gather(
-                    *(_do_pause(rid) for rid in target_rids)
+                # 1-2. PAUSE and drain only replicas that are READY/STARTING; WAKING/PAUSING
+                #      replicas already have 0 running branches and proceed straight to UPDATE_WEIGHTS.
+                need_pause = [
+                    rid
+                    for rid in target_rids
+                    if self.router.replicas[rid].state
+                    in (ReplicaState.READY, ReplicaState.STARTING)
+                ]
+                already_idle = [
+                    rid
+                    for rid in target_rids
+                    if self.router.replicas[rid].state
+                    in (ReplicaState.PAUSING, ReplicaState.WAKING)
+                ]
+                paused_rids, drained_ids, undrained_ids = await self._pause_and_drain(
+                    need_pause, pause_mode, preempt_waiting, failed_replicas
                 )
-                for rid, res in pause_results:
-                    if isinstance(res, Exception):
-                        failed_replicas[rid] = f"PAUSE failed: {res}"
-                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
-                    elif not res.ok or res.state != ReplicaState.PAUSING:
-                        failed_replicas[rid] = (
-                            f"PAUSE rejected: ok={res.ok}, state={res.state}, err={res.error_msg}"
-                        )
-                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
-                    else:
-                        self.router.replicas[rid].state = ReplicaState.PAUSING
-                        paused_rids.append(rid)
-                        for pre_did in res.preempted_req_ids:
-                            meta = paused_dispatch_meta.get(pre_did)
-                            if meta is not None and meta[0] != rid:
-                                continue
-                            if pre_did not in seen_preempted:
-                                seen_preempted.add(pre_did)
-                                expected_preempted.append((rid, pre_did))
+                update_candidates = already_idle + paused_rids
 
-                # 2. Bounded drain window for Data ZMQ delivery of all ACK-reported PREEMPTED reqs
-                #    (handles Control ACK arriving ahead of Data frames cleanly).
-                def _client_id_for(dispatch_id: str) -> str:
-                    meta = paused_dispatch_meta.get(dispatch_id)
-                    if meta is not None:
-                        return meta[1]
-                    entry = self._inflight_by_dispatch.get(dispatch_id)
-                    if entry is not None:
-                        return entry.client_req_id
-                    return dispatch_id
-
-                drained_ids: list[str] = []
-                undrained_ids: list[str] = []
-                wait_events: dict[str, tuple[str, asyncio.Event]] = {}
-                for rid, dispatch_id in expected_preempted:
-                    if dispatch_id not in self._inflight_by_dispatch:
-                        drained_ids.append(_client_id_for(dispatch_id))
-                    else:
-                        ev = asyncio.Event()
-                        self._drain_events[dispatch_id] = ev
-                        wait_events[dispatch_id] = (rid, ev)
-
-                if wait_events:
-                    deadline = time.monotonic() + self.config.pause_drain_timeout_sec
-                    for dispatch_id, (rid, ev) in wait_events.items():
-                        rem = max(0.0, deadline - time.monotonic())
-                        try:
-                            await asyncio.wait_for(ev.wait(), timeout=rem)
-                            drained_ids.append(_client_id_for(dispatch_id))
-                        except TimeoutError:
-                            self._drain_events.pop(dispatch_id, None)
-                            settled = self._fail_inflight_dispatch(
-                                dispatch_id,
-                                f"Preempted partial rollout on replica '{rid}' timed out "
-                                f"during PAUSE drain; retryable",
-                            )
-                            if settled:
-                                undrained_ids.append(_client_id_for(dispatch_id))
-                            else:
-                                # Data arrived concurrently right before timeout settlement.
-                                drained_ids.append(_client_id_for(dispatch_id))
-
-                # 3. Broadcast UPDATE_WEIGHTS to all successfully paused replicas.
+                # 3. Broadcast UPDATE_WEIGHTS to all ready candidates.
                 updated_rids: list[str] = []
 
                 async def _do_update(rid: str) -> tuple[str, ControlAck | Exception]:
@@ -705,13 +1098,17 @@ class ReplicaController:
                         return rid, exc
 
                 update_results = await asyncio.gather(
-                    *(_do_update(rid) for rid in paused_rids)
+                    *(_do_update(rid) for rid in update_candidates)
                 )
                 for rid, res in update_results:
                     if isinstance(res, Exception):
                         failed_replicas[rid] = f"UPDATE_WEIGHTS failed: {res}"
                         self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
-                    elif not res.ok or res.policy_version != target_version:
+                    elif (
+                        not res.ok
+                        or res.policy_version != target_version
+                        or res.state not in (ReplicaState.PAUSING, ReplicaState.WAKING)
+                    ):
                         failed_replicas[rid] = (
                             f"UPDATE_WEIGHTS rejected: ok={res.ok}, state={res.state}, "
                             f"ver={res.policy_version}, err={res.error_msg}"
@@ -719,12 +1116,47 @@ class ReplicaController:
                         self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
                     else:
                         rec = self.router.replicas[rid]
-                        rec.state = ReplicaState.PAUSING
+                        rec.state = res.state
                         rec.policy_version = target_version
+                        rec.staged_policy_version = target_version
                         updated_rids.append(rid)
 
-                # 4. Broadcast RESUME and admit ONLY replicas confirming READY @ target_version.
+                if not resume:
+                    for rid, reason in failed_replicas.items():
+                        self._mark_unhealthy(rid, reason, fail_inflight=True)
+                    if updated_rids:
+                        self._staged_policy_version = target_version
+                        ok = True
+                        err_msg = None
+                    else:
+                        ok = False
+                        err_msg = "0 replicas loaded staged weights"
+                    self._dispatch_locked = True
+                    return WeightSyncReport(
+                        ok=ok,
+                        target_version=target_version,
+                        global_version=self.router.global_policy_version,
+                        staged_policy_version=self._staged_policy_version,
+                        dispatch_locked=self._dispatch_locked,
+                        resumed_replicas=[],
+                        failed_replicas=failed_replicas,
+                        drained_preempted_ids=drained_ids,
+                        undrained_preempted_ids=undrained_ids,
+                        error_msg=err_msg,
+                    )
+
+                # 4. Broadcast RESUME ONLY to fully awake (PAUSING) updated replicas.
                 resumed_rids: list[str] = []
+                resume_candidates = [
+                    rid
+                    for rid in updated_rids
+                    if self.router.replicas[rid].state == ReplicaState.PAUSING
+                ]
+                still_waking = [
+                    rid
+                    for rid in updated_rids
+                    if self.router.replicas[rid].state == ReplicaState.WAKING
+                ]
 
                 async def _do_resume(rid: str) -> tuple[str, ControlAck | Exception]:
                     cmd = ResumeCmd(
@@ -739,42 +1171,52 @@ class ReplicaController:
                     except Exception as exc:
                         return rid, exc
 
-                resume_results = await asyncio.gather(
-                    *(_do_resume(rid) for rid in updated_rids)
-                )
-                for rid, res in resume_results:
-                    if isinstance(res, Exception):
-                        failed_replicas[rid] = f"RESUME failed: {res}"
-                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
-                    elif (
-                        not res.ok
-                        or res.state != ReplicaState.READY
-                        or res.policy_version != target_version
-                    ):
-                        failed_replicas[rid] = (
-                            f"RESUME rejected: ok={res.ok}, state={res.state}, "
-                            f"ver={res.policy_version}, err={res.error_msg}"
-                        )
-                        self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
-                    else:
-                        rec = self.router.replicas[rid]
-                        rec.state = ReplicaState.READY
-                        rec.policy_version = target_version
-                        rec.busy_since_ts = None
-                        resumed_rids.append(rid)
+                if resume_candidates:
+                    resume_results = await asyncio.gather(
+                        *(_do_resume(rid) for rid in resume_candidates)
+                    )
+                    for rid, res in resume_results:
+                        if isinstance(res, Exception):
+                            failed_replicas[rid] = f"RESUME failed: {res}"
+                            self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                        elif (
+                            not res.ok
+                            or res.state != ReplicaState.READY
+                            or res.policy_version != target_version
+                        ):
+                            failed_replicas[rid] = (
+                                f"RESUME rejected: ok={res.ok}, state={res.state}, "
+                                f"ver={res.policy_version}, err={res.error_msg}"
+                            )
+                            self._mark_unhealthy(rid, failed_replicas[rid], fail_inflight=False)
+                        else:
+                            rec = self.router.replicas[rid]
+                            rec.state = ReplicaState.READY
+                            rec.policy_version = target_version
+                            rec.staged_policy_version = None
+                            rec.busy_since_ts = None
+                            resumed_rids.append(rid)
 
-                # 5. Fail only remaining UNRESOLVED inflight futures on failed replicas (never
-                #    touch already-delivered PREEMPTED partial rollouts or already-settled timeouts).
+                # 5. Fail only remaining UNRESOLVED inflight futures on failed replicas.
                 for rid, reason in failed_replicas.items():
                     self._mark_unhealthy(rid, reason, fail_inflight=True)
 
                 # 6. Advance global version and unlock dispatch ONLY if >= 1 replica confirmed READY.
                 if resumed_rids:
                     self.router.on_policy_version_bumped(target_version)
+                    self._staged_policy_version = None
                     self._dispatch_locked = False
                     ok = True
+                    err_msg = None
                 else:
-                    # Keep dispatch locked; do NOT advance global version when 0 replicas confirmed!
+                    if still_waking:
+                        self._staged_policy_version = target_version
+                        err_msg = (
+                            f"Replicas {still_waking} loaded v{target_version} while KV is sleeping; "
+                            "call wake(['kv_cache'], resume=True) to publish"
+                        )
+                    else:
+                        err_msg = None
                     self._dispatch_locked = True
                     ok = False
 
@@ -782,11 +1224,13 @@ class ReplicaController:
                     ok=ok,
                     target_version=target_version,
                     global_version=self.router.global_policy_version,
+                    staged_policy_version=self._staged_policy_version,
                     dispatch_locked=self._dispatch_locked,
                     resumed_replicas=resumed_rids,
                     failed_replicas=failed_replicas,
                     drained_preempted_ids=drained_ids,
                     undrained_preempted_ids=undrained_ids,
+                    error_msg=err_msg,
                 )
             finally:
                 self._in_control_rpc.clear()
@@ -795,6 +1239,7 @@ class ReplicaController:
     def get_health_summary(self) -> dict[str, object]:
         return {
             "global_policy_version": self.router.global_policy_version,
+            "staged_policy_version": self._staged_policy_version,
             "dispatch_locked": self._dispatch_locked,
             "queued_reqs": len(self.waiting_queue),
             "inflight_reqs": len(self._inflight_by_dispatch),
@@ -802,6 +1247,7 @@ class ReplicaController:
                 rid: {
                     "state": rec.state.value,
                     "policy_version": rec.policy_version,
+                    "staged_policy_version": rec.staged_policy_version,
                     "last_step_id": rec.last_step_id,
                     "running_reqs": rec.running_reqs,
                     "waiting_reqs": rec.waiting_reqs,
