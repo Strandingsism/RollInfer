@@ -22,6 +22,8 @@ class SamplingParams(msgspec.Struct, kw_only=True):
     top_k: int = -1  # -1 disables top-k filtering
     stop_token_ids: list[int] = msgspec.field(default_factory=list)
     seeds: list[int] | None = None  # Optional per-branch RNG seeds (len == n)
+    # Optional number of top-K sampler distribution candidates returned per generated token (0 disables).
+    return_top_logprobs: int = 0
 
     def validate(self, num_branches: int = 1) -> None:
         if self.max_new_tokens < 0:
@@ -32,6 +34,20 @@ class SamplingParams(msgspec.Struct, kw_only=True):
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
         if self.top_k == 0 or self.top_k < -1:
             raise ValueError(f"top_k must be -1 or >= 1, got {self.top_k}")
+        if self.return_top_logprobs < 0:
+            raise ValueError(
+                f"return_top_logprobs must be >= 0, got {self.return_top_logprobs}"
+            )
+        if self.return_top_logprobs > 0:
+            if self.temperature == 0.0:
+                raise ValueError(
+                    "return_top_logprobs > 0 requires stochastic sampling (temperature > 0.0)"
+                )
+            if self.top_p < 1.0 or self.top_k != -1:
+                raise ValueError(
+                    "return_top_logprobs > 0 currently requires unfiltered sampling "
+                    "(top_p == 1.0 and top_k == -1)"
+                )
         if self.seeds is not None and len(self.seeds) != num_branches:
             raise ValueError(
                 f"len(seeds)={len(self.seeds)} must match num_branches={num_branches}"
@@ -90,6 +106,13 @@ class BranchOutput(msgspec.Struct, kw_only=True):
     # Optional serialized int16 array for branch-private tokens:
     # shape [len(output_token_ids), num_moe_layers, num_passes, top_k]
     branch_routing_trace: bytes | None = None
+    # Optional compact top-K sampler distribution candidates per generated token:
+    # top_logprob_ids: little-endian int32 [R, K], top_logprob_vals: little-endian float32 [R, K],
+    # support_complete: uint8 bool [R] (1 iff recorded K slots cover the full sampling support).
+    top_logprob_k: int = 0
+    top_logprob_ids: bytes | None = None
+    top_logprob_vals: bytes | None = None
+    support_complete: bytes | None = None
 
 
 class GenerateResp(msgspec.Struct, kw_only=True):

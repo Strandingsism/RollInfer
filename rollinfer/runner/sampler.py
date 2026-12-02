@@ -64,6 +64,11 @@ class SampleOutput:
     token_ids: list[torch.Tensor]  # len == B, each [num_samples] int64
     sampling_logprobs: list[torch.Tensor]  # len == B, each [num_samples] float32
     model_logprobs: list[torch.Tensor | None]  # len == B, each [num_samples] float32 | None
+    # Optional per-row sampler top-K candidates when return_top_logprobs > 0:
+    # ids: [k_i] int32, vals: [k_i] float32, support_complete: bool (True iff k_i covers full support).
+    top_logprob_ids: list[torch.Tensor | None] | None = None
+    top_logprob_vals: list[torch.Tensor | None] | None = None
+    support_complete: list[bool | None] | None = None
 
 
 def _apply_top_k_top_p(
@@ -152,6 +157,16 @@ class Sampler:
         out_tokens: list[torch.Tensor | None] = [None] * batch_size
         out_sampling_lps: list[torch.Tensor | None] = [None] * batch_size
         out_model_lps: list[torch.Tensor | None] = [None] * batch_size
+        want_any_top_lp = any(spec.params.return_top_logprobs > 0 for spec in specs)
+        out_top_ids: list[torch.Tensor | None] | None = (
+            [None] * batch_size if want_any_top_lp else None
+        )
+        out_top_vals: list[torch.Tensor | None] | None = (
+            [None] * batch_size if want_any_top_lp else None
+        )
+        out_support_complete: list[bool | None] | None = (
+            [None] * batch_size if want_any_top_lp else None
+        )
 
         greedy_rows: list[int] = []
         sample_rows: list[int] = []
@@ -229,6 +244,29 @@ class Sampler:
                     max=vocab_size - 1
                 )
                 sampled_lps = log_dist.gather(1, sampled_toks)
+                if want_any_top_lp:
+                    assert (
+                        out_top_ids is not None
+                        and out_top_vals is not None
+                        and out_support_complete is not None
+                    )
+                    max_req_k = max(
+                        min(s.params.return_top_logprobs, vocab_size) for s in s_specs
+                    )
+                    if max_req_k > 0:
+                        top_vals, top_idx = torch.topk(
+                            log_dist, k=max_req_k, dim=-1, sorted=True
+                        )
+                        top_idx_i32 = top_idx.to(torch.int32)
+                        top_vals_f32 = top_vals.to(torch.float32)
+                        for i, sp in enumerate(s_specs):
+                            req_k = sp.params.return_top_logprobs
+                            if req_k > 0:
+                                k_i = min(req_k, vocab_size)
+                                row_idx = sample_rows[i]
+                                out_top_ids[row_idx] = top_idx_i32[i, :k_i]
+                                out_top_vals[row_idx] = top_vals_f32[i, :k_i]
+                                out_support_complete[row_idx] = k_i == vocab_size
                 self._scatter_stochastic_outputs(
                     sample_rows=sample_rows,
                     s_specs=s_specs,
@@ -401,11 +439,25 @@ class Sampler:
                         out_model_lps[row_idx] = raw_ld.index_select(0, toks).to(
                             torch.float32
                         )
+                    if spec.params.return_top_logprobs > 0:
+                        assert (
+                            out_top_ids is not None
+                            and out_top_vals is not None
+                            and out_support_complete is not None
+                        )
+                        k_i = min(spec.params.return_top_logprobs, vocab_size)
+                        tv, ti = torch.topk(log_dist_1d, k=k_i, dim=-1, sorted=True)
+                        out_top_ids[row_idx] = ti.to(torch.int32)
+                        out_top_vals[row_idx] = tv.to(torch.float32)
+                        out_support_complete[row_idx] = k_i == vocab_size
 
         return SampleOutput(
             token_ids=[t for t in out_tokens if t is not None],
             sampling_logprobs=[lp for lp in out_sampling_lps if lp is not None],
             model_logprobs=out_model_lps,
+            top_logprob_ids=out_top_ids,
+            top_logprob_vals=out_top_vals,
+            support_complete=out_support_complete,
         )
 
     @staticmethod

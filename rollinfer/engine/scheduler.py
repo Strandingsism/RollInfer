@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
 import torch
 
 from rollinfer.engine.prefix_tree import SegmentedPrefixTree
@@ -50,6 +51,10 @@ class BranchTracker:
     model_logprobs: list[float] | None
     token_versions: list[TokenVersionSpan]
     pending_input_token: int
+    top_logprob_k: int = 0
+    top_logprob_ids_buf: bytearray | None = None
+    top_logprob_vals_buf: bytearray | None = None
+    support_complete_buf: bytearray | None = None
 
 
 @dataclass
@@ -97,6 +102,58 @@ class _WaitingItem:
             return (b.rollout_start_ts, b.group_bucket_ts, b.enqueue_seq, b.branch_index)
         rt = self.req_tracker
         return (rt.req.rollout_start_ts, rt.group_bucket_ts, rt.enqueue_seq, -1)
+
+
+def _encode_top_logprob_batch(
+    ids_list: list[torch.Tensor | None] | None,
+    vals_list: list[torch.Tensor | None] | None,
+    sup_list: list[bool | None] | None,
+    num_rows: int,
+) -> list[tuple[int, bytes, bytes, int] | None]:
+    """Serialize all active rows' top-K candidates with at most 2 batched GPU->CPU transfers."""
+    encoded: list[tuple[int, bytes, bytes, int] | None] = [None] * num_rows
+    if ids_list is None or vals_list is None:
+        return encoded
+
+    active_rows: list[int] = []
+    id_chunks: list[torch.Tensor] = []
+    val_chunks: list[torch.Tensor] = []
+    row_ks: list[int] = []
+    for row_idx in range(num_rows):
+        ids_t = ids_list[row_idx]
+        vals_t = vals_list[row_idx]
+        if ids_t is not None and vals_t is not None:
+            active_rows.append(row_idx)
+            id_chunks.append(ids_t)
+            val_chunks.append(vals_t)
+            row_ks.append(int(ids_t.shape[0]))
+
+    if not active_rows:
+        return encoded
+
+    # Flatten across rows (supports both homogeneous and heterogeneous K) for 2 fixed D2H copies.
+    flat_ids_np = np.ascontiguousarray(
+        torch.cat(id_chunks, dim=0).detach().cpu().numpy(), dtype="<i4"
+    )
+    flat_vals_np = np.ascontiguousarray(
+        torch.cat(val_chunks, dim=0).detach().cpu().numpy(), dtype="<f4"
+    )
+    offset = 0
+    for row_idx, k in zip(active_rows, row_ks, strict=True):
+        end = offset + k
+        sup_flag = (
+            1
+            if (sup_list is not None and sup_list[row_idx])
+            else 0
+        )
+        encoded[row_idx] = (
+            k,
+            flat_ids_np[offset:end].tobytes(),
+            flat_vals_np[offset:end].tobytes(),
+            sup_flag,
+        )
+        offset = end
+    return encoded
 
 
 def _append_version_span(
@@ -227,6 +284,25 @@ class RolloutScheduler:
     def _make_branch_output(
         self, b: BranchTracker, finish_reason: FinishReason
     ) -> BranchOutput:
+        num_out = len(b.output_token_ids)
+        if b.top_logprob_k > 0 and num_out > 0:
+            assert (
+                b.top_logprob_ids_buf is not None
+                and b.top_logprob_vals_buf is not None
+                and b.support_complete_buf is not None
+            )
+            top_k = b.top_logprob_k
+            top_ids: bytes | None = bytes(b.top_logprob_ids_buf)
+            top_vals: bytes | None = bytes(b.top_logprob_vals_buf)
+            sup_bytes: bytes | None = bytes(b.support_complete_buf)
+            assert len(top_ids) == num_out * top_k * 4
+            assert len(top_vals) == num_out * top_k * 4
+            assert len(sup_bytes) == num_out
+        else:
+            top_k = 0
+            top_ids = None
+            top_vals = None
+            sup_bytes = None
         return BranchOutput(
             rollout_id=b.rollout_id,
             output_token_ids=list(b.output_token_ids),
@@ -244,6 +320,10 @@ class RolloutScheduler:
             ],
             finish_reason=finish_reason,
             branch_routing_trace=None,
+            top_logprob_k=top_k,
+            top_logprob_ids=top_ids,
+            top_logprob_vals=top_vals,
+            support_complete=sup_bytes,
         )
 
     def _finish_active_branch(
@@ -559,6 +639,7 @@ class RolloutScheduler:
                     top_k=b.sampling_params.top_k,
                     stop_token_ids=list(b.stop_token_ids),
                     seeds=[b.base_seed] if b.base_seed is not None else None,
+                    return_top_logprobs=b.sampling_params.return_top_logprobs,
                 )
                 sample_specs.append(
                     SampleSpec(
@@ -581,12 +662,19 @@ class RolloutScheduler:
 
         samp_out = self.sampler.sample(fwd_out.logits, sample_specs)
         cur_ver = self.prefix_tree.current_policy_version
+        encoded_top_lps = _encode_top_logprob_batch(
+            samp_out.top_logprob_ids,
+            samp_out.top_logprob_vals,
+            samp_out.support_complete,
+            num_rows=len(staged),
+        )
 
         for row_idx, (item, parent_sid, _, _) in enumerate(staged):
             toks_t = samp_out.token_ids[row_idx].tolist()
             samp_lps = samp_out.sampling_logprobs[row_idx].tolist()
             mod_lps_t = samp_out.model_logprobs[row_idx]
             mod_lps = mod_lps_t.tolist() if mod_lps_t is not None else None
+            row_top_lp = encoded_top_lps[row_idx]
 
             if item.branch_tracker is not None:
                 # Resumed retracted branch: append sampled token and either finish or enter Decode.
@@ -597,6 +685,17 @@ class RolloutScheduler:
                 b.sampling_logprobs.append(float(samp_lps[0]))
                 if b.model_logprobs is not None and mod_lps is not None:
                     b.model_logprobs.append(float(mod_lps[0]))
+                if row_top_lp is not None:
+                    top_k, ids_b, vals_b, sup_b = row_top_lp
+                    assert (
+                        b.top_logprob_ids_buf is not None
+                        and b.top_logprob_vals_buf is not None
+                        and b.support_complete_buf is not None
+                    )
+                    assert b.top_logprob_k == top_k
+                    b.top_logprob_ids_buf.extend(ids_b)
+                    b.top_logprob_vals_buf.extend(vals_b)
+                    b.support_complete_buf.append(sup_b)
                 _append_version_span(b.token_versions, cur_ver)
                 b.pending_input_token = tok
                 b.seq_id = parent_sid
@@ -639,6 +738,16 @@ class RolloutScheduler:
                         ],
                         finish_reason=finish_reason,
                         branch_routing_trace=None,
+                        top_logprob_k=row_top_lp[0] if row_top_lp is not None else 0,
+                        top_logprob_ids=(
+                            row_top_lp[1] if row_top_lp is not None else None
+                        ),
+                        top_logprob_vals=(
+                            row_top_lp[2] if row_top_lp is not None else None
+                        ),
+                        support_complete=(
+                            bytes([row_top_lp[3]]) if row_top_lp is not None else None
+                        ),
                     )
                 else:
                     survivors.append((bi, tok, slp, mlp))
@@ -669,6 +778,7 @@ class RolloutScheduler:
                     first_samp_lp=slp,
                     first_mod_lp=mlp,
                     policy_version=cur_ver,
+                    first_top_lp=row_top_lp,
                 )
                 self._active_branches[parent_sid] = b
                 item.req_tracker.active_branch_ids.add(parent_sid)
@@ -711,6 +821,7 @@ class RolloutScheduler:
                     first_samp_lp=slp,
                     first_mod_lp=mlp,
                     policy_version=cur_ver,
+                    first_top_lp=row_top_lp,
                 )
                 self._active_branches[child_sid] = b
                 item.req_tracker.active_branch_ids.add(child_sid)
@@ -726,6 +837,7 @@ class RolloutScheduler:
         first_samp_lp: float,
         first_mod_lp: float | None,
         policy_version: int,
+        first_top_lp: tuple[int, bytes, bytes, int] | None = None,
     ) -> BranchTracker:
         req = req_tracker.req
         sp = req.sampling_params
@@ -756,6 +868,16 @@ class RolloutScheduler:
                 )
             ],
             pending_input_token=first_token,
+            top_logprob_k=first_top_lp[0] if first_top_lp is not None else 0,
+            top_logprob_ids_buf=(
+                bytearray(first_top_lp[1]) if first_top_lp is not None else None
+            ),
+            top_logprob_vals_buf=(
+                bytearray(first_top_lp[2]) if first_top_lp is not None else None
+            ),
+            support_complete_buf=(
+                bytearray([first_top_lp[3]]) if first_top_lp is not None else None
+            ),
         )
 
     @staticmethod
@@ -879,6 +1001,7 @@ class RolloutScheduler:
                     top_k=b.sampling_params.top_k,
                     stop_token_ids=list(b.stop_token_ids),
                     seeds=[b.base_seed] if b.base_seed is not None else None,
+                    return_top_logprobs=b.sampling_params.return_top_logprobs,
                 )
                 sample_specs.append(
                     SampleSpec(
@@ -904,6 +1027,12 @@ class RolloutScheduler:
                 if need_mlp
                 else None
             )
+            encoded_top_lps = _encode_top_logprob_batch(
+                samp_out.top_logprob_ids,
+                samp_out.top_logprob_vals,
+                samp_out.support_complete,
+                num_rows=len(candidates),
+            )
 
             for row_idx, b in enumerate(candidates):
                 tok = int(all_toks[row_idx])
@@ -915,6 +1044,18 @@ class RolloutScheduler:
                 b.sampling_logprobs.append(slp)
                 if b.model_logprobs is not None and mlp is not None:
                     b.model_logprobs.append(mlp)
+                row_top_lp = encoded_top_lps[row_idx]
+                if row_top_lp is not None:
+                    top_k, ids_b, vals_b, sup_b = row_top_lp
+                    assert (
+                        b.top_logprob_ids_buf is not None
+                        and b.top_logprob_vals_buf is not None
+                        and b.support_complete_buf is not None
+                    )
+                    assert b.top_logprob_k == top_k
+                    b.top_logprob_ids_buf.extend(ids_b)
+                    b.top_logprob_vals_buf.extend(vals_b)
+                    b.support_complete_buf.append(sup_b)
                 _append_version_span(b.token_versions, cur_ver)
                 b.pending_input_token = tok
 
